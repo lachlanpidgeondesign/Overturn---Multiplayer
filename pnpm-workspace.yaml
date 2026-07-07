@@ -1,5 +1,10 @@
 packages:
   - '.'
+overrides:
+  vite: "6.3.5"
+onlyBuiltDependencies:
+  - '@tailwindcss/oxide'
+  - esbuild
 supportedArchitectures:
   os:
     - linux
@@ -10,3 +15,8 @@ supportedArchitectures:
     - glibc
 # Refuse packages published < 7 days ago, matching the root pnpm-workspace.yaml.
 minimumReleaseAge: 10080
+minimumReleaseAgeExclude:
+  - hono
+allowBuilds:
+  '@tailwindcss/oxide': false
+  esbuild: false
