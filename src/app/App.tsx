@@ -9,7 +9,7 @@ import TutorialScreen from "./components/TutorialScreen";
 import { isValidWord } from "./utils/dictionary-expanded";
 import { trackGameEnd, initializeConsent } from "./utils/analytics";
 import { createGame, joinGame, getGame, updateGame } from "./utils/multiplayer";
-import { toast, Toaster } from "sonner@2.0.3";
+import { toast, Toaster } from "sonner";
 
 // Game types
 type Player = "blue" | "red" | null;
