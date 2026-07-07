@@ -6,9 +6,9 @@ import { motion, AnimatePresence } from "motion/react";
 import EndGameScreen from "./components/EndGameScreen";
 import StartGameScreen from "./components/StartGameScreen";
 import TutorialScreen from "./components/TutorialScreen";
-import { isValidWord } from "./utils/dictionary-expanded";
+import { isValidWord } from "./utils/dictionary";
 import { trackGameEnd, initializeConsent } from "./utils/analytics";
-import { createGame, joinGame, getGame, updateGame } from "./utils/multiplayer";
+import { createGame, joinGame, getGame, updateGame, skipTurn, requestRematch } from "./utils/multiplayer";
 import { toast, Toaster } from "sonner";
 
 // Game types
@@ -228,6 +228,14 @@ export default function App() {
   const [playerSide, setPlayerSide] = useState<"blue" | "red">("blue");
   const [opponentConnected, setOpponentConnected] = useState(false);
 
+  // Rematch coordination (multiplayer): both players must opt in to play again.
+  const [rematchRequested, setRematchRequested] = useState(false);
+  const [opponentWantsRematch, setOpponentWantsRematch] = useState(false);
+  // Track the server's action counter and round so we only react to new,
+  // unseen actions from the opponent instead of diffing the whole board.
+  const lastMoveCountRef = useRef(0);
+  const roundRef = useRef(0);
+
   // Check for game ID in URL
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -244,26 +252,58 @@ export default function App() {
     const interval = setInterval(async () => {
       try {
         const game = await getGame(multiplayerGameId);
-        if (game) {
-          // Update board if changed
-          const currentBoardJson = JSON.stringify(board);
-          const newBoardJson = JSON.stringify(game.board);
-          if (currentBoardJson !== newBoardJson) {
-             setBoard(game.board);
+        if (!game) return;
+
+        // Opponent connected
+        if (game.status === 'playing' && !opponentConnected) {
+          setOpponentConnected(true);
+          toast.success("Opponent connected!");
+        }
+
+        // Reflect the opponent's rematch opt-in on the end screen.
+        if (game.rematch) {
+          const opponentSide = playerSide === "blue" ? "red" : "blue";
+          setOpponentWantsRematch(Boolean(game.rematch[opponentSide]));
+        }
+
+        // A rematch reset advances the round: start a fresh game for both.
+        const serverRound = game.round ?? 0;
+        if (serverRound > roundRef.current) {
+          startFreshRound(game);
+          toast.success("Rematch! New game starting.");
+          return;
+        }
+
+        const serverMoveCount = game.moveCount;
+        if (typeof serverMoveCount === "number") {
+          // New server: only react to actions we haven't applied yet.
+          if (serverMoveCount > lastMoveCountRef.current) {
+            lastMoveCountRef.current = serverMoveCount;
+            setBoard(game.board);
+            setCurrentPlayer(game.currentPlayer);
+
+            const opponentSide = playerSide === "blue" ? "red" : "blue";
+            if (game.lastWordPlayer === opponentSide) {
+              if (game.lastWord) {
+                const opponentWord = game.lastWord as string;
+                setPlayedWords(prev => [...prev, { word: opponentWord, player: opponentSide }]);
+                setUsedWords(prev => new Set(prev).add(opponentWord));
+                setLastValidWord(opponentWord);
+                setLastValidWordPlayer(opponentSide);
+                toast(`Opponent played "${opponentWord}"`);
+              } else {
+                toast("Opponent skipped their turn");
+              }
+            }
           }
-          
-          if (game.currentPlayer !== currentPlayer) {
-             setCurrentPlayer(game.currentPlayer);
-          }
-          
-          if (game.status === 'playing' && !opponentConnected) {
-             setOpponentConnected(true);
-             toast.success("Opponent connected!");
-          }
-          
-          if (game.status === 'finished' && !gameOver) {
-             setGameOver(true);
-          }
+        } else {
+          // Old server fallback: diff the board directly.
+          if (JSON.stringify(board) !== JSON.stringify(game.board)) setBoard(game.board);
+          if (game.currentPlayer !== currentPlayer) setCurrentPlayer(game.currentPlayer);
+        }
+
+        if (game.status === 'finished' && !gameOver) {
+          setGameOver(true);
         }
       } catch (e) {
         console.error("Polling error", e);
@@ -271,7 +311,7 @@ export default function App() {
     }, 2000);
 
     return () => clearInterval(interval);
-  }, [isMultiplayer, multiplayerGameId, board, currentPlayer, opponentConnected, gameOver]);
+  }, [isMultiplayer, multiplayerGameId, board, currentPlayer, opponentConnected, gameOver, playerSide]);
 
   async function handleJoinGame(id: string) {
     try {
@@ -282,6 +322,10 @@ export default function App() {
         setIsMultiplayer(true);
         setMultiplayerGameId(id);
         setPlayerSide("red");
+        lastMoveCountRef.current = game.moveCount ?? 0;
+        roundRef.current = game.round ?? 0;
+        setPlayedWords([]);
+        setUsedWords(new Set());
         setGameStarted(true);
         setOpponentConnected(true);
         toast.success("Joined game!");
@@ -307,6 +351,10 @@ export default function App() {
       setIsMultiplayer(true);
       setMultiplayerGameId(id);
       setPlayerSide("blue");
+      lastMoveCountRef.current = 0;
+      roundRef.current = 0;
+      setPlayedWords([]);
+      setUsedWords(new Set());
       setGameStarted(true);
       setOpponentConnected(false);
       
@@ -372,6 +420,9 @@ export default function App() {
   const [aiIsThinking, setAiIsThinking] = useState(false);
   const [aiSelectedCells, setAiSelectedCells] = useState<[number, number][]>([]);
   const [userWordsPlayed, setUserWordsPlayed] = useState<string[]>([]); // Track user's words for analytics
+  // Ordered history of every word played this game, tagged by which side played
+  // it, so both players can clearly see each other's entries.
+  const [playedWords, setPlayedWords] = useState<{ word: string; player: "blue" | "red" }[]>([]);
   const lastTouchPosition = useRef<{ x: number; y: number } | null>(null);
 
   // Initialize Google Analytics consent on app load
@@ -420,20 +471,107 @@ export default function App() {
     setSelectedCells([]);
     setCurrentWord("");
     setLastValidWord(null);
+    setLastValidWordPlayer(null);
     setInvalidWordMessage(null);
     setUsedWords(new Set());
     setUserWordsPlayed([]); // Reset words played for new game
-    
+    setPlayedWords([]);
+
     // Reset multiplayer state
     setIsMultiplayer(false);
     setMultiplayerGameId(null);
     setOpponentConnected(false);
-    
+    setRematchRequested(false);
+    setOpponentWantsRematch(false);
+    lastMoveCountRef.current = 0;
+    roundRef.current = 0;
+
     // Clear URL param if present
     if (window.history.pushState) {
         const newUrl = window.location.protocol + "//" + window.location.host + window.location.pathname;
         window.history.pushState({path:newUrl},'',newUrl);
     }
+  }
+
+  // Reset local state for a fresh multiplayer round after both players opt into
+  // a rematch. Keeps the players connected in the same game.
+  function startFreshRound(game: any) {
+    roundRef.current = game.round ?? roundRef.current;
+    lastMoveCountRef.current = game.moveCount ?? 0;
+    setBoard(game.board);
+    setCurrentPlayer(game.currentPlayer ?? "blue");
+    setGameOver(false);
+    setShowAdmirePuzzle(false);
+    setSelectedCells([]);
+    setCurrentWord("");
+    setIsSelecting(false);
+    setLastValidWord(null);
+    setLastValidWordPlayer(null);
+    setInvalidWordMessage(null);
+    setUsedWords(new Set());
+    setUserWordsPlayed([]);
+    setPlayedWords([]);
+    setRematchRequested(false);
+    setOpponentWantsRematch(false);
+  }
+
+  // Skip / pass the current turn when no words can be found.
+  function handleSkip() {
+    if (gameOver) return;
+    // Abandon any in-progress selection.
+    setSelectedCells([]);
+    setCurrentWord("");
+    setIsSelecting(false);
+
+    if (isMultiplayer) {
+      if (!multiplayerGameId || currentPlayer !== playerSide) return; // not your turn
+      const nextPlayer = playerSide === "blue" ? "red" : "blue";
+      setCurrentPlayer(nextPlayer);
+      setLastValidWord(null);
+      toast("You skipped your turn");
+      skipTurn(multiplayerGameId, playerSide, nextPlayer)
+        .then(state => {
+          if (state && typeof state.moveCount === "number") lastMoveCountRef.current = state.moveCount;
+          if (state && state.status === "finished") {
+            const w = bluePieces > redPieces ? "player" : redPieces > bluePieces ? "ai" : "tie";
+            trackGameEnd(bluePieces, redPieces, w, userWordsPlayed);
+            setGameOver(true);
+          }
+        })
+        .catch(e => console.error(e));
+      return;
+    }
+
+    // Single-player: pass the turn to the AI.
+    if (currentPlayer !== "blue") return;
+    setLastValidWord(null);
+    toast("You skipped your turn");
+    setCurrentPlayer("red");
+    setTimeout(() => aiTurn(board), 600);
+  }
+
+  // Play again. In multiplayer both players must opt in before the board resets.
+  function handlePlayAgain() {
+    if (isMultiplayer && multiplayerGameId) {
+      const freshBoard = INITIAL_LETTERS.map(row => row.map(letter => ({ letter, piece: null })));
+      setRematchRequested(true);
+      requestRematch(multiplayerGameId, playerSide, freshBoard)
+        .then(state => {
+          if (!state) {
+            toast.error("Couldn't reach your opponent. Starting a new game.");
+            restartGame();
+            return;
+          }
+          // If the opponent had already opted in, the round advances now.
+          if ((state.round ?? 0) > roundRef.current) {
+            startFreshRound(state);
+            toast.success("Rematch! New game starting.");
+          }
+        })
+        .catch(() => restartGame());
+      return;
+    }
+    restartGame();
   }
 
   // Check if two cells are adjacent (including diagonals)
@@ -578,11 +716,27 @@ export default function App() {
     
     // Track user's word for analytics
     setUserWordsPlayed(prev => [...prev, word]);
+
+    // Record the word in the shared history so both players can see it.
+    setPlayedWords(prev => [...prev, { word, player: activeColor }]);
     
     if (isMultiplayer && multiplayerGameId) {
       const nextPlayer = activeColor === "blue" ? "red" : "blue";
+      // End the game as soon as the grid is completely filled.
+      const boardFull = newBoard.every(r => r.every(cell => cell.piece !== null));
+      let winner: "blue" | "red" | "tie" | undefined;
+      if (boardFull) {
+        const blue = newBoard.flat().filter(c => c.piece === "blue").length;
+        const red = newBoard.flat().filter(c => c.piece === "red").length;
+        winner = blue > red ? "blue" : red > blue ? "red" : "tie";
+        const analyticsWinner = winner === "tie" ? "tie" : winner === playerSide ? "player" : "ai";
+        trackGameEnd(blue, red, analyticsWinner, userWordsPlayed);
+        setGameOver(true);
+      }
       setCurrentPlayer(nextPlayer);
-      updateGame(multiplayerGameId, newBoard, nextPlayer, false).catch(e => console.error(e));
+      updateGame(multiplayerGameId, newBoard, nextPlayer, boardFull, winner, word, activeColor)
+        .then(state => { if (state && typeof state.moveCount === "number") lastMoveCountRef.current = state.moveCount; })
+        .catch(e => console.error(e));
       
       setSelectedCells([]);
       setCurrentWord("");
@@ -709,6 +863,7 @@ export default function App() {
           setLastValidWord(chosen.word);
           setLastValidWordPlayer("red");
           setUsedWords(prev => new Set(prev).add(chosen.word));
+          setPlayedWords(prev => [...prev, { word: chosen.word, player: "red" }]);
           setAiSelectedCells([]);
           setCurrentPlayer("blue");
           
@@ -975,6 +1130,14 @@ export default function App() {
   const bluePieces = board.flat().filter(c => c.piece === "blue").length;
   const redPieces = board.flat().filter(c => c.piece === "red").length;
 
+  // Whether the local player may skip right now (it's their turn and the game
+  // is still going). In single-player the AI must not be mid-move.
+  const canSkip = !gameOver && (
+    isMultiplayer
+      ? (opponentConnected && currentPlayer === playerSide)
+      : (currentPlayer === "blue" && !aiIsThinking && aiSelectedCells.length === 0)
+  );
+
   // Show Start Game Screen when game hasn't started yet (Moved to AnimatePresence at the bottom)
   /* if (!gameStarted) ... */
 
@@ -986,8 +1149,13 @@ export default function App() {
         bluePieces={bluePieces}
         redWords={0}
         redPieces={redPieces}
-        onPlayAgain={restartGame}
+        onPlayAgain={handlePlayAgain}
         onAdmirePuzzle={() => setShowAdmirePuzzle(true)}
+        isMultiplayer={isMultiplayer}
+        playerSide={playerSide}
+        playedWords={playedWords}
+        rematchRequested={rematchRequested}
+        opponentWantsRematch={opponentWantsRematch}
       />
     );
   }
@@ -1002,7 +1170,7 @@ export default function App() {
             <p className="font-['Inter:Semi_Bold',sans-serif] font-semibold text-[#191919]">Final Puzzle</p>
             <div className="flex gap-3">
               <button 
-                onClick={restartGame}
+                onClick={handlePlayAgain}
                 className="bg-[#926725] px-6 py-2 rounded-full text-[#fcfcfc] font-['Inter:Semi_Bold',sans-serif] font-semibold hover:bg-[#7a5620] transition-colors"
               >
                 Play Again
@@ -1254,6 +1422,49 @@ export default function App() {
                 )}
               </p>
             </div>
+
+            {/* Skip turn — for when no words can be found */}
+            <button
+              onClick={handleSkip}
+              disabled={!canSkip}
+              className={`w-full rounded-[16px] py-3 px-4 border-2 font-['Inter:Semi_Bold',sans-serif] font-semibold text-[13px] transition-colors ${
+                canSkip
+                  ? "bg-[#fcfcfc] border-[#f8cd8b] text-[#926725] hover:bg-[#fdeed8] cursor-pointer"
+                  : "bg-[#f5f5f5] border-[#eeeeee] text-[#bbbbbb] cursor-not-allowed"
+              }`}
+            >
+              Can't find a word? Skip turn
+            </button>
+
+            {/* Words played — clearly shows both players' entries */}
+            {playedWords.length > 0 && (
+              <div className="rounded-[16px] p-3 bg-[#fcfcfc] border-2 border-[#f0f0f0]">
+                <p className="font-['Inter:Semi_Bold',sans-serif] font-semibold text-[12px] text-[#666666] mb-2">
+                  Words played
+                </p>
+                <div className="flex flex-wrap gap-2 max-h-[104px] overflow-y-auto">
+                  {[...playedWords].reverse().map((entry, i) => {
+                    const isBlue = entry.player === "blue";
+                    const who = isMultiplayer
+                      ? (entry.player === playerSide ? "You" : "Opponent")
+                      : (isBlue ? "You" : "Extra");
+                    return (
+                      <span
+                        key={`${entry.word}-${playedWords.length - i}`}
+                        title={`${who} played ${entry.word}`}
+                        className={`inline-flex items-center px-2.5 py-1 rounded-full text-[12px] font-['Inter:Semi_Bold',sans-serif] font-semibold border ${
+                          isBlue
+                            ? "bg-[#e6edf7] text-[#004db3] border-[#004db3]/40"
+                            : "bg-[#fce9ed] text-[#e01c44] border-[#e01c44]/40"
+                        } ${i === 0 ? "ring-2 ring-offset-1 ring-[#926725]/40" : ""}`}
+                      >
+                        {entry.word}
+                      </span>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
         </div>
       </div>

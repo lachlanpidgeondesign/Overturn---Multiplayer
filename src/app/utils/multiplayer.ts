@@ -54,18 +54,62 @@ export async function getGame(id: string) {
   }
 }
 
-export async function updateGame(id: string, board: any[][], currentPlayer: string, gameOver: boolean, winner?: string) {
+export async function updateGame(
+  id: string,
+  board: any[][],
+  currentPlayer: string,
+  gameOver: boolean,
+  winner?: string,
+  lastWord?: string | null,
+  lastWordPlayer?: string | null,
+) {
   try {
     const res = await fetch(`${BASE_URL}/game/move`, {
       method: 'POST',
       headers: authHeaders,
-      body: JSON.stringify({ id, board, currentPlayer, gameOver, winner }),
+      body: JSON.stringify({ id, board, currentPlayer, gameOver, winner, lastWord, lastWordPlayer }),
     });
     if (!res.ok) return null;
     const data = await res.json();
     return data?.error ? null : data;
   } catch (e) {
     console.error('updateGame failed', e);
+    return null;
+  }
+}
+
+// Pass the turn to the opponent when no words can be found. Two consecutive
+// skips end the game (handled server-side).
+export async function skipTurn(id: string, side: string, currentPlayer: string) {
+  try {
+    const res = await fetch(`${BASE_URL}/game/skip`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ id, side, currentPlayer }),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return data?.error ? null : data;
+  } catch (e) {
+    console.error('skipTurn failed', e);
+    return null;
+  }
+}
+
+// Opt in to a rematch. The game only resets once both players have opted in.
+// `board` is the fresh starting board used when the reset happens.
+export async function requestRematch(id: string, side: string, board: any[][]) {
+  try {
+    const res = await fetch(`${BASE_URL}/game/rematch`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ id, side, board }),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return data?.error ? null : data;
+  } catch (e) {
+    console.error('requestRematch failed', e);
     return null;
   }
 }
