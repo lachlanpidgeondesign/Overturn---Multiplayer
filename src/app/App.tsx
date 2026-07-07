@@ -298,6 +298,10 @@ export default function App() {
     try {
       const newBoard = INITIAL_LETTERS.map(row => row.map(letter => ({ letter, piece: null })));
       const { id } = await createGame(newBoard);
+      if (!id) {
+        toast.error("Failed to create game. Please try again.");
+        return;
+      }
       setBoard(newBoard);
       setCurrentPlayer("blue");
       setIsMultiplayer(true);
@@ -306,8 +310,11 @@ export default function App() {
       setGameStarted(true);
       setOpponentConnected(false);
       
-      // Copy link to clipboard using fallback mechanism
-      const url = `${window.location.origin}?gameId=${id}`;
+      // Build an invite link that preserves the full app path (important for
+      // GitHub Pages, where the app is served from a sub-path like
+      // /Overturn---Multiplayer/). Using only origin would drop that path and 404.
+      const basePath = window.location.pathname.replace(/index\.html?$/, "");
+      const url = `${window.location.origin}${basePath}?gameId=${id}`;
       
       const copyLegacy = () => {
         const textArea = document.createElement("textarea");
@@ -335,9 +342,19 @@ export default function App() {
         window.prompt("Game created! Copy this link to invite your opponent:", url);
       };
 
-      // Direct fallback chain: Legacy -> Manual
-      if (!copyLegacy()) {
-        showManualCopy();
+      // Prefer the modern async Clipboard API (works on HTTPS such as GitHub
+      // Pages), then fall back to execCommand, then to a manual copy prompt.
+      try {
+        if (navigator.clipboard && window.isSecureContext) {
+          await navigator.clipboard.writeText(url);
+          toast.success("Game created! Link copied — send it to a friend!");
+        } else if (!copyLegacy()) {
+          showManualCopy();
+        }
+      } catch {
+        if (!copyLegacy()) {
+          showManualCopy();
+        }
       }
     } catch (e) {
       console.error(e);
