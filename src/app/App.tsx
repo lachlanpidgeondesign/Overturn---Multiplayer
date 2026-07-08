@@ -7,6 +7,7 @@ import EndGameScreen from "./components/EndGameScreen";
 import StartGameScreen from "./components/StartGameScreen";
 import TutorialScreen from "./components/TutorialScreen";
 import { isValidWord } from "./utils/dictionary";
+import { generateBoard, getDailySeed, randomSeed, poolBoardCells } from "./utils/boardGenerator";
 import { trackGameEnd, initializeConsent } from "./utils/analytics";
 import { createGame, joinGame, getGame, updateGame, skipTurn, requestRematch } from "./utils/multiplayer";
 import { toast, Toaster } from "sonner";
@@ -17,16 +18,6 @@ type CellState = {
   letter: string;
   piece: Player;
 };
-
-// 6x6 grid with letters optimized for word formation
-const INITIAL_LETTERS = [
-  ["S", "T", "A", "R", "E", "D"],
-  ["P", "A", "T", "H", "S", "I"],
-  ["E", "C", "H", "O", "E", "S"],
-  ["L", "I", "N", "E", "S", "T"],
-  ["L", "O", "V", "E", "R", "S"],
-  ["S", "E", "E", "D", "E", "D"]
-];
 
 function IcoChevronLeft() {
   return (
@@ -88,6 +79,7 @@ function GameCell({
   row,
   col,
   isAiSelected,
+  revealDelay = 0,
 }: { 
   letter: string; 
   piece: Player; 
@@ -102,6 +94,7 @@ function GameCell({
   onTouchEnd: () => void;
   row: number;
   col: number;
+  revealDelay?: number;
 }) {
   const bgColor = piece === "blue" ? "#e6edf7" : piece === "red" ? "#fce9ed" : "#ffffff";
   const letterTextColor = piece === "blue" ? "text-[#004db3]" : piece === "red" ? "text-[#e01c44]" : "text-[#191919]";
@@ -126,6 +119,13 @@ function GameCell({
       whileHover={{ scale: piece ? 1 : 1.05 }}
       transition={{ duration: 0.1 }}
     >
+      <motion.div
+        className="absolute inset-0"
+        style={{ transformPerspective: 600 }}
+        initial={{ opacity: 0, scale: 0.4, rotateX: -70 }}
+        animate={{ opacity: 1, scale: 1, rotateX: 0 }}
+        transition={{ delay: revealDelay, duration: 0.35, ease: [0.34, 1.4, 0.64, 1] }}
+      >
       <div className="absolute inset-0 border-2 border-[#e5e7eb] rounded-full overflow-hidden" data-cell={`${row},${col}`}>
         <div className="flex flex-col items-center justify-center size-full" data-cell={`${row},${col}`}>
           {piece && (
@@ -154,6 +154,7 @@ function GameCell({
           )}
         </div>
       </div>
+      </motion.div>
     </motion.div>
   );
 }
@@ -212,9 +213,10 @@ function ScoreCard({ player, pieces, name, isActive = false }: { player: "blue" 
 }
 
 export default function App() {
-  const [board, setBoard] = useState<CellState[][]>(() => 
-    INITIAL_LETTERS.map(row => row.map(letter => ({ letter, piece: null })))
-  );
+  const [board, setBoard] = useState<CellState[][]>(() => poolBoardCells());
+  // Bumped whenever a brand-new board is generated so the grid cells remount
+  // and replay their reveal animation.
+  const [boardRevealKey, setBoardRevealKey] = useState(0);
   const [currentPlayer, setCurrentPlayer] = useState<"blue" | "red">("blue");
   const [gameStarted, setGameStarted] = useState(false);
   const [gameOver, setGameOver] = useState(false);
@@ -318,6 +320,7 @@ export default function App() {
       const game = await joinGame(id);
       if (game) {
         setBoard(game.board);
+        setBoardRevealKey(k => k + 1);
         setCurrentPlayer(game.currentPlayer);
         setIsMultiplayer(true);
         setMultiplayerGameId(id);
@@ -340,13 +343,14 @@ export default function App() {
 
   async function handleStartOnlineGame() {
     try {
-      const newBoard = INITIAL_LETTERS.map(row => row.map(letter => ({ letter, piece: null })));
+      const newBoard = generateBoard({ seed: randomSeed() });
       const { id } = await createGame(newBoard);
       if (!id) {
         toast.error("Failed to create game. Please try again.");
         return;
       }
       setBoard(newBoard);
+      setBoardRevealKey(k => k + 1);
       setCurrentPlayer("blue");
       setIsMultiplayer(true);
       setMultiplayerGameId(id);
@@ -462,8 +466,9 @@ export default function App() {
 
   // Restart game function
   function restartGame() {
-    const newBoard = INITIAL_LETTERS.map(row => row.map(letter => ({ letter, piece: null })));
+    const newBoard = generateBoard({ seed: randomSeed() });
     setBoard(newBoard);
+    setBoardRevealKey(k => k + 1);
     setCurrentPlayer("blue");
     setGameOver(false);
     setShowAdmirePuzzle(false);
@@ -493,12 +498,51 @@ export default function App() {
     }
   }
 
+  // Shared setup for a fresh single-player game on a freshly generated board.
+  function beginLocalGame(seed: string) {
+    setBoard(generateBoard({ seed }));
+    setBoardRevealKey(k => k + 1);
+    setCurrentPlayer("blue");
+    setGameOver(false);
+    setShowAdmirePuzzle(false);
+    setSelectedCells([]);
+    setCurrentWord("");
+    setIsSelecting(false);
+    setLastValidWord(null);
+    setLastValidWordPlayer(null);
+    setInvalidWordMessage(null);
+    setUsedWords(new Set());
+    setUserWordsPlayed([]);
+    setPlayedWords([]);
+    setAiSelectedCells([]);
+    setAiIsThinking(false);
+    setIsMultiplayer(false);
+    setMultiplayerGameId(null);
+    setOpponentConnected(false);
+    setRematchRequested(false);
+    setOpponentWantsRematch(false);
+    lastMoveCountRef.current = 0;
+    roundRef.current = 0;
+    setGameStarted(true);
+  }
+
+  // Start a local game on a fresh, randomly generated board.
+  function handleStartLocalGame() {
+    beginLocalGame(randomSeed());
+  }
+
+  // Start the shared Daily Challenge board — identical for everyone each day.
+  function handleStartDailyGame() {
+    beginLocalGame(getDailySeed());
+  }
+
   // Reset local state for a fresh multiplayer round after both players opt into
   // a rematch. Keeps the players connected in the same game.
   function startFreshRound(game: any) {
     roundRef.current = game.round ?? roundRef.current;
     lastMoveCountRef.current = game.moveCount ?? 0;
     setBoard(game.board);
+    setBoardRevealKey(k => k + 1);
     setCurrentPlayer(game.currentPlayer ?? "blue");
     setGameOver(false);
     setShowAdmirePuzzle(false);
@@ -553,7 +597,7 @@ export default function App() {
   // Play again. In multiplayer both players must opt in before the board resets.
   function handlePlayAgain() {
     if (isMultiplayer && multiplayerGameId) {
-      const freshBoard = INITIAL_LETTERS.map(row => row.map(letter => ({ letter, piece: null })));
+      const freshBoard = generateBoard({ seed: randomSeed() });
       setRematchRequested(true);
       requestRematch(multiplayerGameId, playerSide, freshBoard)
         .then(state => {
@@ -1321,7 +1365,7 @@ export default function App() {
                 {board.map((row, rowIndex) =>
                   row.map((cell, colIndex) => (
                     <div 
-                      key={`${rowIndex}-${colIndex}`} 
+                      key={`${boardRevealKey}-${rowIndex}-${colIndex}`} 
                       data-cell={`${rowIndex},${colIndex}`} 
                       id={`cell-${rowIndex}-${colIndex}`}
                       className="relative"
@@ -1341,6 +1385,7 @@ export default function App() {
                         onTouchEnd={handleTouchEnd}
                         row={rowIndex}
                         col={colIndex}
+                        revealDelay={(rowIndex + colIndex) * 0.04}
                       />
                     </div>
                   ))
@@ -1488,7 +1533,7 @@ export default function App() {
       
       <AnimatePresence>
         {!gameStarted && (
-          <StartGameScreen onStartGame={() => setGameStarted(true)} onPlayOnline={handleStartOnlineGame} />
+          <StartGameScreen onStartGame={handleStartLocalGame} onPlayOnline={handleStartOnlineGame} onPlayDaily={handleStartDailyGame} />
         )}
       </AnimatePresence>
     </div>

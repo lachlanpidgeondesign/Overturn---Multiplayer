@@ -4,6 +4,7 @@ import imgImage1 from "figma:asset/9a840c33ec02cc37afffaa4950a13c8dc1cd8ed2.png"
 interface StartGameScreenProps {
   onStartGame: () => void;
   onPlayOnline: () => void;
+  onPlayDaily: () => void;
 }
 
 function TextContainer() {
@@ -15,7 +16,7 @@ function TextContainer() {
   );
 }
 
-function PuzzleStartContainer({ onStartGame, onPlayOnline }: StartGameScreenProps) {
+function PuzzleStartContainer({ onStartGame, onPlayOnline, onPlayDaily }: StartGameScreenProps) {
   return (
     <div className="absolute content-stretch flex flex-col gap-[32px] items-center left-1/2 top-[calc(50%+0.5px)] translate-x-[-50%] translate-y-[-50%]" data-name="Puzzle Start Container">
       <div className="relative shrink-0 size-[150px]" data-name="image 1">
@@ -23,6 +24,15 @@ function PuzzleStartContainer({ onStartGame, onPlayOnline }: StartGameScreenProp
       </div>
       <TextContainer />
       <div className="flex flex-col gap-4 items-center">
+        <button 
+          onClick={onPlayDaily}
+          className="bg-[#614518] box-border content-stretch flex gap-[10px] items-center justify-center px-[24px] py-[12px] relative rounded-[50px] shrink-0 w-[160px] hover:bg-[#4d3612] transition-colors cursor-pointer" 
+          data-name="System Button"
+        >
+          <div className="flex flex-col font-['Inter:Semi_Bold',sans-serif] font-semibold justify-center leading-[0] not-italic relative shrink-0 text-[#fcfcfc] text-[15px] text-center text-nowrap">
+            <p className="leading-[20px] whitespace-pre">Daily Challenge</p>
+          </div>
+        </button>
         <button 
           onClick={onStartGame}
           className="bg-[#191919] box-border content-stretch flex gap-[10px] items-center justify-center px-[24px] py-[12px] relative rounded-[50px] shrink-0 w-[160px] hover:bg-[#333333] transition-colors cursor-pointer" 
@@ -46,7 +56,7 @@ function PuzzleStartContainer({ onStartGame, onPlayOnline }: StartGameScreenProp
   );
 }
 
-export default function StartGameScreen({ onStartGame, onPlayOnline }: StartGameScreenProps) {
+export default function StartGameScreen({ onStartGame, onPlayOnline, onPlayDaily }: StartGameScreenProps) {
   return (
     <motion.div 
       className="bg-[#f8cd8b] fixed inset-0 z-50 flex items-center justify-center" 
@@ -54,7 +64,7 @@ export default function StartGameScreen({ onStartGame, onPlayOnline }: StartGame
       exit={{ opacity: 0 }}
       transition={{ duration: 0.5, ease: "easeInOut" }}
     >
-      <PuzzleStartContainer onStartGame={onStartGame} onPlayOnline={onPlayOnline} />
+      <PuzzleStartContainer onStartGame={onStartGame} onPlayOnline={onPlayOnline} onPlayDaily={onPlayDaily} />
     </motion.div>
   );
 }
