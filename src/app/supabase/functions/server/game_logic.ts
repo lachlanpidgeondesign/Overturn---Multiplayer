@@ -2,6 +2,14 @@ import * as kv from './kv_store.tsx';
 
 export type Side = "blue" | "red";
 
+// A cell protected from being overturned for `turnsRemaining` opponent turns.
+export interface Shield {
+  row: number;
+  col: number;
+  owner: Side;
+  turnsRemaining: number;
+}
+
 export interface GameState {
   id: string;
   board: any[][];
@@ -22,6 +30,11 @@ export interface GameState {
   rematch: { blue: boolean; red: boolean };
   // Increments each time a rematch resets the board, so clients can detect it.
   round: number;
+  // Cells currently protected from being overturned, with per-shield timers.
+  shields: Shield[];
+  // The most recent power-up action (reroll/shield), tagged with the moveCount
+  // it happened at so clients can tell a power-up apart from a word or skip.
+  lastPowerup: { side: Side; type: string; moveCount: number } | null;
 }
 
 function newGameState(id: string, board: any[][]): GameState {
@@ -37,6 +50,8 @@ function newGameState(id: string, board: any[][]): GameState {
     passCount: 0,
     rematch: { blue: false, red: false },
     round: 0,
+    shields: [],
+    lastPowerup: null,
   };
 }
 
@@ -48,6 +63,8 @@ function withDefaults(game: any): GameState {
     moveCount: 0,
     passCount: 0,
     round: 0,
+    shields: [],
+    lastPowerup: null,
     ...game,
     rematch: { blue: false, red: false, ...(game?.rematch ?? {}) },
   };
@@ -102,6 +119,7 @@ export async function updateGame(
   winner?: string,
   lastWord?: string | null,
   lastWordPlayer?: Side | null,
+  shields?: Shield[],
 ): Promise<GameState | null> {
   const raw = await kv.get(`game:${id}`);
   if (!raw) return null;
@@ -114,6 +132,7 @@ export async function updateGame(
   game.passCount = 0; // a real word breaks any skip streak
   if (lastWord !== undefined) game.lastWord = lastWord;
   if (lastWordPlayer !== undefined) game.lastWordPlayer = lastWordPlayer ?? null;
+  if (shields !== undefined) game.shields = shields;
 
   if (gameOver) {
     game.status = "finished";
@@ -128,6 +147,7 @@ export async function skipTurn(
   id: string,
   side: Side,
   currentPlayer: Side,
+  shields?: Shield[],
 ): Promise<GameState | null> {
   const raw = await kv.get(`game:${id}`);
   if (!raw) return null;
@@ -139,12 +159,38 @@ export async function skipTurn(
   game.passCount = (game.passCount ?? 0) + 1;
   game.lastWord = null;
   game.lastWordPlayer = side;
+  if (shields !== undefined) game.shields = shields;
 
   // Two consecutive skips means neither player can move: end the game.
   if (game.passCount >= 2) {
     game.status = "finished";
     game.winner = computeWinner(game.board);
   }
+
+  await kv.set(`game:${id}`, game);
+  return game;
+}
+
+// Apply a power-up that changes the shared board/shields (reroll or shield).
+// A power-up is a free action within the current player's turn: it advances the
+// move counter (so the opponent notices) but does NOT change whose turn it is
+// or touch the skip streak.
+export async function applyPowerup(
+  id: string,
+  side: Side,
+  board: any[][],
+  shields: Shield[],
+  powerupType: string,
+): Promise<GameState | null> {
+  const raw = await kv.get(`game:${id}`);
+  if (!raw) return null;
+  const game = withDefaults(raw);
+
+  game.board = board;
+  if (shields !== undefined) game.shields = shields;
+  game.lastUpdated = Date.now();
+  game.moveCount = (game.moveCount ?? 0) + 1;
+  game.lastPowerup = { side, type: powerupType, moveCount: game.moveCount };
 
   await kv.set(`game:${id}`, game);
   return game;
@@ -174,6 +220,8 @@ export async function requestRematch(
     game.moveCount = (game.moveCount ?? 0) + 1;
     game.round = (game.round ?? 0) + 1;
     game.rematch = { blue: false, red: false };
+    game.shields = [];
+    game.lastPowerup = null;
   }
 
   await kv.set(`game:${id}`, game);

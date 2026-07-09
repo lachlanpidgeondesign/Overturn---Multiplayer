@@ -63,8 +63,8 @@ app.get("/make-server-8f22fd6d/game/:id", async (c) => {
 
 app.post("/make-server-8f22fd6d/game/move", async (c) => {
   try {
-    const { id, board, currentPlayer, gameOver, winner, lastWord, lastWordPlayer } = await c.req.json();
-    const gameState = await game.updateGame(id, board, currentPlayer, gameOver, winner, lastWord, lastWordPlayer);
+    const { id, board, currentPlayer, gameOver, winner, lastWord, lastWordPlayer, shields } = await c.req.json();
+    const gameState = await game.updateGame(id, board, currentPlayer, gameOver, winner, lastWord, lastWordPlayer, shields);
     if (!gameState) return c.json({ error: "Game not found" }, 404);
     return c.json(gameState);
   } catch (e) {
@@ -75,8 +75,20 @@ app.post("/make-server-8f22fd6d/game/move", async (c) => {
 
 app.post("/make-server-8f22fd6d/game/skip", async (c) => {
   try {
-    const { id, side, currentPlayer } = await c.req.json();
-    const gameState = await game.skipTurn(id, side, currentPlayer);
+    const { id, side, currentPlayer, shields } = await c.req.json();
+    const gameState = await game.skipTurn(id, side, currentPlayer, shields);
+    if (!gameState) return c.json({ error: "Game not found" }, 404);
+    return c.json(gameState);
+  } catch (e) {
+    console.error(e);
+    return c.json({ error: String(e) }, 500);
+  }
+});
+
+app.post("/make-server-8f22fd6d/game/powerup", async (c) => {
+  try {
+    const { id, side, board, shields, powerupType } = await c.req.json();
+    const gameState = await game.applyPowerup(id, side, board, shields, powerupType);
     if (!gameState) return c.json({ error: "Game not found" }, 404);
     return c.json(gameState);
   } catch (e) {

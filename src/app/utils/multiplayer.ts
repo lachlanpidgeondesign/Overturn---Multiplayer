@@ -62,12 +62,13 @@ export async function updateGame(
   winner?: string,
   lastWord?: string | null,
   lastWordPlayer?: string | null,
+  shields?: any[],
 ) {
   try {
     const res = await fetch(`${BASE_URL}/game/move`, {
       method: 'POST',
       headers: authHeaders,
-      body: JSON.stringify({ id, board, currentPlayer, gameOver, winner, lastWord, lastWordPlayer }),
+      body: JSON.stringify({ id, board, currentPlayer, gameOver, winner, lastWord, lastWordPlayer, shields }),
     });
     if (!res.ok) return null;
     const data = await res.json();
@@ -80,18 +81,43 @@ export async function updateGame(
 
 // Pass the turn to the opponent when no words can be found. Two consecutive
 // skips end the game (handled server-side).
-export async function skipTurn(id: string, side: string, currentPlayer: string) {
+export async function skipTurn(id: string, side: string, currentPlayer: string, shields?: any[]) {
   try {
     const res = await fetch(`${BASE_URL}/game/skip`, {
       method: 'POST',
       headers: authHeaders,
-      body: JSON.stringify({ id, side, currentPlayer }),
+      body: JSON.stringify({ id, side, currentPlayer, shields }),
     });
     if (!res.ok) return null;
     const data = await res.json();
     return data?.error ? null : data;
   } catch (e) {
     console.error('skipTurn failed', e);
+    return null;
+  }
+}
+
+// Apply a board/shield-changing power-up (reroll or shield). Does not change
+// whose turn it is; the server just relays the new board + shields plus a note
+// so the opponent can be told which power-up was used.
+export async function applyPowerup(
+  id: string,
+  side: string,
+  board: any[][],
+  shields: any[],
+  powerupType: string,
+) {
+  try {
+    const res = await fetch(`${BASE_URL}/game/powerup`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ id, side, board, shields, powerupType }),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return data?.error ? null : data;
+  } catch (e) {
+    console.error('applyPowerup failed', e);
     return null;
   }
 }

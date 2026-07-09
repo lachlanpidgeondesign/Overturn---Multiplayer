@@ -9,7 +9,20 @@ import TutorialScreen from "./components/TutorialScreen";
 import { isValidWord } from "./utils/dictionary";
 import { generateBoard, getDailySeed, randomSeed, poolBoardCells } from "./utils/boardGenerator";
 import { trackGameEnd, initializeConsent } from "./utils/analytics";
-import { createGame, joinGame, getGame, updateGame, skipTurn, requestRematch } from "./utils/multiplayer";
+import { createGame, joinGame, getGame, updateGame, skipTurn, requestRematch, applyPowerup } from "./utils/multiplayer";
+import {
+  DEFAULT_POWERUP_CHARGES,
+  POWERUP_LABELS,
+  MAX_SHIELD_CELLS,
+  SHIELD_DURATION,
+  pickFriendlyLetter,
+  isCellShielded,
+  decrementShields,
+  type PowerupType,
+  type PowerupCharges,
+  type Shield,
+} from "./utils/powerups";
+import { Lightbulb, Repeat, Shield as ShieldIcon } from "lucide-react";
 import { toast, Toaster } from "sonner";
 
 // Game types
@@ -79,6 +92,10 @@ function GameCell({
   row,
   col,
   isAiSelected,
+  isHintCell = false,
+  isRerollTarget = false,
+  isShielded = false,
+  isShieldCandidate = false,
   revealDelay = 0,
 }: { 
   letter: string; 
@@ -94,14 +111,35 @@ function GameCell({
   onTouchEnd: () => void;
   row: number;
   col: number;
+  isHintCell?: boolean;
+  isRerollTarget?: boolean;
+  isShielded?: boolean;
+  isShieldCandidate?: boolean;
   revealDelay?: number;
 }) {
   const bgColor = piece === "blue" ? "#e6edf7" : piece === "red" ? "#fce9ed" : "#ffffff";
   const letterTextColor = piece === "blue" ? "text-[#004db3]" : piece === "red" ? "text-[#e01c44]" : "text-[#191919]";
+
+  // Highlight ring, in priority order: active word selection, AI selection,
+  // then the various power-up affordances (shield placement, hint, reroll), and
+  // finally a persistent subtle ring for cells that are already shielded.
+  const ringClass = (isSelected || isInSelectedPath)
+    ? "ring-2 ring-[#926725] ring-offset-2"
+    : isAiSelected
+      ? "ring-2 ring-[#d32f2f] ring-offset-2"
+      : isShieldCandidate
+        ? "ring-2 ring-[#f5a623] ring-offset-2"
+        : isHintCell
+          ? "ring-2 ring-[#2e7d32] ring-offset-2"
+          : isRerollTarget
+            ? "ring-2 ring-[#00897b] ring-offset-2"
+            : isShielded
+              ? "ring-2 ring-[#f5a623]/60 ring-offset-1"
+              : "";
   
   return (
     <motion.div 
-      className={`relative cursor-pointer select-none rounded-full ${isSelected || isInSelectedPath ? 'ring-2 ring-[#926725] ring-offset-2' : ''} ${isAiSelected ? 'ring-2 ring-[#d32f2f] ring-offset-2' : ''}`}
+      className={`relative cursor-pointer select-none rounded-full ${ringClass}`}
       data-cell={`${row},${col}`}
       style={{
         backgroundColor: bgColor,
@@ -155,6 +193,14 @@ function GameCell({
         </div>
       </div>
       </motion.div>
+      {isShielded && (
+        <div
+          className="absolute -top-1 -right-1 z-20 bg-[#f5a623] rounded-full p-[3px] shadow-sm pointer-events-none"
+          data-cell={`${row},${col}`}
+        >
+          <ShieldIcon className="w-3 h-3 text-white" strokeWidth={2.5} />
+        </div>
+      )}
     </motion.div>
   );
 }
@@ -209,6 +255,48 @@ function ScoreCard({ player, pieces, name, isActive = false }: { player: "blue" 
         </div>
       </div>
     </motion.div>
+  );
+}
+
+function PowerupButton({
+  label,
+  Icon,
+  charges,
+  active,
+  disabled,
+  onClick,
+  color,
+}: {
+  label: string;
+  Icon: React.ComponentType<{ className?: string; strokeWidth?: number }>;
+  charges: number;
+  active: boolean;
+  disabled: boolean;
+  onClick: () => void;
+  color: string;
+}) {
+  return (
+    <button
+      onClick={onClick}
+      disabled={disabled}
+      className={`flex flex-col items-center gap-1 rounded-[12px] py-2 px-1 border-2 transition-colors ${
+        disabled
+          ? "border-[#eeeeee] bg-[#f5f5f5] cursor-not-allowed"
+          : active
+            ? "bg-[#fdeed8] cursor-pointer"
+            : "border-[#f0f0f0] bg-white hover:bg-[#faf6ef] cursor-pointer"
+      }`}
+      style={{
+        color: disabled ? "#bbbbbb" : color,
+        borderColor: active && !disabled ? color : undefined,
+      }}
+    >
+      <Icon className="w-5 h-5" strokeWidth={2.25} />
+      <span className="font-['Inter:Semi_Bold',sans-serif] font-semibold text-[12px]">{label}</span>
+      <span className="font-['Inter:Semi_Bold',sans-serif] font-semibold text-[10px] opacity-80">
+        {charges} left
+      </span>
+    </button>
   );
 }
 
@@ -282,10 +370,20 @@ export default function App() {
           if (serverMoveCount > lastMoveCountRef.current) {
             lastMoveCountRef.current = serverMoveCount;
             setBoard(game.board);
+            if (Array.isArray(game.shields)) setShields(game.shields);
             setCurrentPlayer(game.currentPlayer);
 
             const opponentSide = playerSide === "blue" ? "red" : "blue";
-            if (game.lastWordPlayer === opponentSide) {
+            // Tell a power-up action apart from a word/skip using lastPowerup.
+            const powerupAction = game.lastPowerup && game.lastPowerup.moveCount === serverMoveCount
+              ? game.lastPowerup
+              : null;
+            if (powerupAction) {
+              if (powerupAction.side === opponentSide) {
+                const label = POWERUP_LABELS[powerupAction.type as PowerupType] ?? "a power-up";
+                toast(`Opponent used ${label}`);
+              }
+            } else if (game.lastWordPlayer === opponentSide) {
               if (game.lastWord) {
                 const opponentWord = game.lastWord as string;
                 setPlayedWords(prev => [...prev, { word: opponentWord, player: opponentSide }]);
@@ -329,6 +427,7 @@ export default function App() {
         roundRef.current = game.round ?? 0;
         setPlayedWords([]);
         setUsedWords(new Set());
+        resetPowerups();
         setGameStarted(true);
         setOpponentConnected(true);
         toast.success("Joined game!");
@@ -359,6 +458,7 @@ export default function App() {
       roundRef.current = 0;
       setPlayedWords([]);
       setUsedWords(new Set());
+      resetPowerups();
       setGameStarted(true);
       setOpponentConnected(false);
       
@@ -427,7 +527,32 @@ export default function App() {
   // Ordered history of every word played this game, tagged by which side played
   // it, so both players can clearly see each other's entries.
   const [playedWords, setPlayedWords] = useState<{ word: string; player: "blue" | "red" }[]>([]);
+
+  // ---- Power-ups -----------------------------------------------------------
+  // Remaining uses of each power-up this game.
+  const [powerupCharges, setPowerupCharges] = useState<PowerupCharges>({ ...DEFAULT_POWERUP_CHARGES });
+  // Cells currently protected from being overturned, with per-shield timers.
+  const [shields, setShields] = useState<Shield[]>([]);
+  // Which power-up "mode" is active (waiting for the player to tap a cell), if any.
+  const [activePowerup, setActivePowerup] = useState<PowerupType | null>(null);
+  // Cells the player has tapped while placing a Shield (before confirming).
+  const [shieldSelection, setShieldSelection] = useState<[number, number][]>([]);
+  // Cells highlighted by the most recent Hint.
+  const [hintCells, setHintCells] = useState<[number, number][]>([]);
   const lastTouchPosition = useRef<{ x: number; y: number } | null>(null);
+
+  // The colour the local human controls. In single-player that is always blue;
+  // in multiplayer it is whichever side this client joined as.
+  const myColor: "blue" | "red" = isMultiplayer ? playerSide : "blue";
+
+  // Reset all power-up state for a brand-new game/round.
+  function resetPowerups() {
+    setPowerupCharges({ ...DEFAULT_POWERUP_CHARGES });
+    setShields([]);
+    setActivePowerup(null);
+    setShieldSelection([]);
+    setHintCells([]);
+  }
 
   // Initialize Google Analytics consent on app load
   useEffect(() => {
@@ -481,6 +606,7 @@ export default function App() {
     setUsedWords(new Set());
     setUserWordsPlayed([]); // Reset words played for new game
     setPlayedWords([]);
+    resetPowerups();
 
     // Reset multiplayer state
     setIsMultiplayer(false);
@@ -516,6 +642,7 @@ export default function App() {
     setPlayedWords([]);
     setAiSelectedCells([]);
     setAiIsThinking(false);
+    resetPowerups();
     setIsMultiplayer(false);
     setMultiplayerGameId(null);
     setOpponentConnected(false);
@@ -557,23 +684,29 @@ export default function App() {
     setPlayedWords([]);
     setRematchRequested(false);
     setOpponentWantsRematch(false);
+    resetPowerups();
   }
 
   // Skip / pass the current turn when no words can be found.
   function handleSkip() {
     if (gameOver) return;
-    // Abandon any in-progress selection.
+    // Abandon any in-progress selection or armed power-up.
     setSelectedCells([]);
     setCurrentWord("");
     setIsSelecting(false);
+    setActivePowerup(null);
+    setShieldSelection([]);
 
     if (isMultiplayer) {
       if (!multiplayerGameId || currentPlayer !== playerSide) return; // not your turn
       const nextPlayer = playerSide === "blue" ? "red" : "blue";
+      // Skipping is a turn: count down the opponent's shields.
+      const nextShields = decrementShields(shields, playerSide);
+      setShields(nextShields);
       setCurrentPlayer(nextPlayer);
       setLastValidWord(null);
       toast("You skipped your turn");
-      skipTurn(multiplayerGameId, playerSide, nextPlayer)
+      skipTurn(multiplayerGameId, playerSide, nextPlayer, nextShields)
         .then(state => {
           if (state && typeof state.moveCount === "number") lastMoveCountRef.current = state.moveCount;
           if (state && state.status === "finished") {
@@ -625,8 +758,154 @@ export default function App() {
     return Math.abs(r1 - r2) <= 1 && Math.abs(c1 - c2) <= 1 && !(r1 === r2 && c1 === c2);
   }
 
+  // ---- Power-up actions ----------------------------------------------------
+
+  // True when it's the local player's turn and the game is live, so power-ups
+  // may be used. Mirrors the Skip button's gating.
+  const canUsePowerups = !gameOver && (
+    isMultiplayer
+      ? (opponentConnected && currentPlayer === playerSide)
+      : (currentPlayer === "blue" && !aiIsThinking && aiSelectedCells.length === 0)
+  );
+
+  // Cancel any in-progress power-up mode and discard a pending shield selection.
+  function cancelPowerup() {
+    setActivePowerup(null);
+    setShieldSelection([]);
+  }
+
+  // Toggle a power-up mode. Hint fires immediately; Reroll and Shield arm a
+  // tap-mode. Re-tapping the active mode cancels it.
+  function activatePowerup(type: PowerupType) {
+    if (!canUsePowerups) return;
+    if (activePowerup === type) { cancelPowerup(); return; }
+    if (powerupCharges[type] <= 0) return;
+    // Abandon any in-progress word selection and stale hint.
+    setSelectedCells([]);
+    setCurrentWord("");
+    setIsSelecting(false);
+    setHintCells([]);
+    if (type === "hint") {
+      useHint();
+      return;
+    }
+    setShieldSelection([]);
+    setActivePowerup(type);
+  }
+
+  // Hint: reveal the shortest currently-playable word. Client-only; free action.
+  function useHint() {
+    if (powerupCharges.hint <= 0) return;
+    const found = findHintWord(board);
+    if (!found) {
+      toast("No words available right now — try a Reroll or Skip");
+      return;
+    }
+    setHintCells(found.cells);
+    setPowerupCharges(prev => ({ ...prev, hint: prev.hint - 1 }));
+    toast.success(`Hint: there's a ${found.word.length}-letter word here`);
+    window.setTimeout(() => {
+      setHintCells(prev => (prev === found.cells ? [] : prev));
+    }, 4000);
+  }
+
+  // Find the shortest legal word the current player could play right now,
+  // respecting the same rules as a real move.
+  function findHintWord(currentBoard: CellState[][]): { word: string; cells: [number, number][] } | null {
+    const hasClaimedPieces = currentBoard.some(row => row.some(cell => cell.piece !== null));
+    const found: { word: string; cells: [number, number][] }[] = [];
+    for (let r = 0; r < 6; r++) {
+      for (let c = 0; c < 6; c++) {
+        findWordsFromCell(r, c, currentBoard, [], "", found, hasClaimedPieces);
+      }
+    }
+    const legal = found.filter(({ word, cells }) => {
+      if (usedWords.has(word)) return false;
+      if (!hasClaimedPieces) return true;
+      const sharesClaimed = cells.some(([r, c]) => currentBoard[r][c].piece !== null);
+      const hasEmpty = cells.some(([r, c]) => currentBoard[r][c].piece === null);
+      return sharesClaimed && hasEmpty;
+    });
+    if (legal.length === 0) return null;
+    legal.sort((a, b) => a.word.length - b.word.length);
+    return legal[0];
+  }
+
+  // Reroll: replace one empty cell's letter with a friendlier one.
+  function handleRerollTap(row: number, col: number) {
+    if (powerupCharges.reroll <= 0) { cancelPowerup(); return; }
+    const cell = board[row][col];
+    if (cell.piece !== null) {
+      toast("Reroll only works on empty (unclaimed) circles");
+      return;
+    }
+    const newLetter = pickFriendlyLetter(cell.letter);
+    const newBoard = board.map(r => r.map(c => ({ ...c })));
+    newBoard[row][col].letter = newLetter;
+    setBoard(newBoard);
+    setPowerupCharges(prev => ({ ...prev, reroll: prev.reroll - 1 }));
+    setActivePowerup(null);
+    setHintCells([]);
+    toast.success(`Rerolled to "${newLetter}"`);
+    // Sync the new board to the opponent without ending the turn.
+    if (isMultiplayer && multiplayerGameId) {
+      applyPowerup(multiplayerGameId, myColor, newBoard, shields, "reroll")
+        .then(state => { if (state && typeof state.moveCount === "number") lastMoveCountRef.current = state.moveCount; })
+        .catch(e => console.error(e));
+    }
+  }
+
+  // Shield: toggle one of your own cells in/out of the pending shield selection.
+  function toggleShieldCell(row: number, col: number) {
+    const cell = board[row][col];
+    if (cell.piece !== myColor) {
+      toast("Shield only protects your own circles");
+      return;
+    }
+    if (isCellShielded(shields, row, col, myColor)) {
+      toast("That circle is already shielded");
+      return;
+    }
+    setShieldSelection(prev => {
+      const exists = prev.some(([r, c]) => r === row && c === col);
+      if (exists) return prev.filter(([r, c]) => !(r === row && c === col));
+      if (prev.length >= MAX_SHIELD_CELLS) {
+        toast(`You can shield up to ${MAX_SHIELD_CELLS} circles`);
+        return prev;
+      }
+      return [...prev, [row, col]];
+    });
+  }
+
+  // Confirm the pending shield selection: lock those cells for the opponent's
+  // next couple of turns. Free action — does not end the turn.
+  function confirmShield() {
+    if (shieldSelection.length === 0) { cancelPowerup(); return; }
+    if (powerupCharges.shield <= 0) { cancelPowerup(); return; }
+    const newShields: Shield[] = [
+      ...shields,
+      ...shieldSelection.map(([row, col]) => ({ row, col, owner: myColor, turnsRemaining: SHIELD_DURATION })),
+    ];
+    const count = shieldSelection.length;
+    setShields(newShields);
+    setPowerupCharges(prev => ({ ...prev, shield: prev.shield - 1 }));
+    setActivePowerup(null);
+    setShieldSelection([]);
+    toast.success(`Shielded ${count} circle${count > 1 ? "s" : ""}`);
+    if (isMultiplayer && multiplayerGameId) {
+      applyPowerup(multiplayerGameId, myColor, board, newShields, "shield")
+        .then(state => { if (state && typeof state.moveCount === "number") lastMoveCountRef.current = state.moveCount; })
+        .catch(e => console.error(e));
+    }
+  }
+
   // Handle cell selection
   function handleCellSelect(row: number, col: number) {
+    // While a tap-based power-up is armed, taps drive the power-up instead of
+    // starting a word.
+    if (activePowerup === "reroll") { handleRerollTap(row, col); return; }
+    if (activePowerup === "shield") { toggleShieldCell(row, col); return; }
+
     if (isMultiplayer) {
       if (currentPlayer !== playerSide) return;
     } else {
@@ -637,6 +916,7 @@ export default function App() {
     
     // Start new selection
     if (selectedCells.length === 0) {
+      setHintCells([]);
       setSelectedCells([newCell]);
       setCurrentWord(board[row][col].letter);
       setIsSelecting(true);
@@ -671,6 +951,8 @@ export default function App() {
 
   // Handle selection end
   function handleSelectionEnd() {
+    // Ignore while a power-up tap-mode is armed.
+    if (activePowerup) return;
     const word = currentWord;
     
     // Check 1: Word must be at least 4 letters
@@ -746,10 +1028,18 @@ export default function App() {
     // All checks passed - claim cells for player
     const newBoard = board.map(row => row.map(cell => ({ ...cell })));
     const activeColor = isMultiplayer ? playerSide : "blue";
+    const opponentColor = activeColor === "blue" ? "red" : "blue";
     
     selectedCells.forEach(([r, c]) => {
-      newBoard[r][c].piece = activeColor;
+      // A word may pass through the opponent's shielded cells, but it cannot
+      // overturn them — they keep their owner until the shield expires.
+      const protectedByOpponent =
+        newBoard[r][c].piece === opponentColor && isCellShielded(shields, r, c, opponentColor);
+      if (!protectedByOpponent) newBoard[r][c].piece = activeColor;
     });
+    // This move counts down the opponent's shields.
+    const nextShields = decrementShields(shields, activeColor);
+    setShields(nextShields);
     setBoard(newBoard);
     setLastValidWord(word);
     setLastValidWordPlayer(activeColor);
@@ -778,7 +1068,7 @@ export default function App() {
         setGameOver(true);
       }
       setCurrentPlayer(nextPlayer);
-      updateGame(multiplayerGameId, newBoard, nextPlayer, boardFull, winner, word, activeColor)
+      updateGame(multiplayerGameId, newBoard, nextPlayer, boardFull, winner, word, activeColor, nextShields)
         .then(state => { if (state && typeof state.moveCount === "number") lastMoveCountRef.current = state.moveCount; })
         .catch(e => console.error(e));
       
@@ -897,10 +1187,12 @@ export default function App() {
           // Wait a bit before claiming
           await new Promise(resolve => setTimeout(resolve, 400));
           
-          // Claim cells
+          // Claim cells (respecting any shields the human has placed).
           const newBoard = currentBoard.map(row => row.map(cell => ({ ...cell })));
           chosen.cells.forEach(([r, c]) => {
-            newBoard[r][c].piece = "red";
+            const protectedByHuman =
+              newBoard[r][c].piece === "blue" && isCellShielded(shields, r, c, "blue");
+            if (!protectedByHuman) newBoard[r][c].piece = "red";
           });
           
           setBoard(newBoard);
@@ -908,6 +1200,7 @@ export default function App() {
           setLastValidWordPlayer("red");
           setUsedWords(prev => new Set(prev).add(chosen.word));
           setPlayedWords(prev => [...prev, { word: chosen.word, player: "red" }]);
+          setShields(prev => decrementShields(prev, "red"));
           setAiSelectedCells([]);
           setCurrentPlayer("blue");
           
@@ -1377,6 +1670,10 @@ export default function App() {
                         isSelected={selectedCells.some(([r, c]) => r === rowIndex && c === colIndex)}
                         isInSelectedPath={selectedCells.some(([r, c]) => r === rowIndex && c === colIndex)}
                         isAiSelected={aiSelectedCells.some(([r, c]) => r === rowIndex && c === colIndex)}
+                        isHintCell={hintCells.some(([r, c]) => r === rowIndex && c === colIndex)}
+                        isRerollTarget={activePowerup === "reroll" && cell.piece === null}
+                        isShielded={isCellShielded(shields, rowIndex, colIndex)}
+                        isShieldCandidate={shieldSelection.some(([r, c]) => r === rowIndex && c === colIndex)}
                         onMouseDown={() => handleMouseDown(rowIndex, colIndex)}
                         onMouseEnter={() => handleMouseEnter(rowIndex, colIndex)}
                         onMouseUp={handleMouseUp}
@@ -1466,6 +1763,77 @@ export default function App() {
                    currentPlayer === "blue" ? "Your turn" : "Extra is thinking..."
                 )}
               </p>
+            </div>
+
+            {/* Power-ups */}
+            <div className="rounded-[16px] p-3 bg-[#fcfcfc] border-2 border-[#f0f0f0]">
+              <div className="flex items-center justify-between mb-2">
+                <p className="font-['Inter:Semi_Bold',sans-serif] font-semibold text-[12px] text-[#666666]">
+                  Power-ups
+                </p>
+                {activePowerup && (
+                  <button
+                    onClick={cancelPowerup}
+                    className="text-[12px] font-['Inter:Semi_Bold',sans-serif] font-semibold text-[#926725] hover:underline"
+                  >
+                    Cancel
+                  </button>
+                )}
+              </div>
+
+              {activePowerup === "reroll" && (
+                <p className="text-[12px] text-[#00897b] font-['Inter:Semi_Bold',sans-serif] font-semibold mb-2 text-center">
+                  Tap an empty circle to reroll its letter
+                </p>
+              )}
+              {activePowerup === "shield" && (
+                <div className="mb-2 flex flex-col gap-2">
+                  <p className="text-[12px] text-[#b26a00] font-['Inter:Semi_Bold',sans-serif] font-semibold text-center">
+                    Tap up to {MAX_SHIELD_CELLS} of your circles ({shieldSelection.length}/{MAX_SHIELD_CELLS})
+                  </p>
+                  <button
+                    onClick={confirmShield}
+                    disabled={shieldSelection.length === 0}
+                    className={`w-full rounded-[12px] py-2 px-3 font-['Inter:Semi_Bold',sans-serif] font-semibold text-[12px] transition-colors ${
+                      shieldSelection.length > 0
+                        ? "bg-[#f5a623] text-white hover:bg-[#e0951a] cursor-pointer"
+                        : "bg-[#f5f5f5] text-[#bbbbbb] cursor-not-allowed"
+                    }`}
+                  >
+                    Confirm shield
+                  </button>
+                </div>
+              )}
+
+              <div className="grid grid-cols-3 gap-2">
+                <PowerupButton
+                  label="Hint"
+                  Icon={Lightbulb}
+                  charges={powerupCharges.hint}
+                  active={false}
+                  disabled={!canUsePowerups || powerupCharges.hint <= 0}
+                  onClick={() => activatePowerup("hint")}
+                  color="#2e7d32"
+                />
+                <PowerupButton
+                  label="Reroll"
+                  Icon={Repeat}
+                  charges={powerupCharges.reroll}
+                  active={activePowerup === "reroll"}
+                  disabled={!canUsePowerups || powerupCharges.reroll <= 0 || !board.some(r => r.some(c => c.piece === null))}
+                  onClick={() => activatePowerup("reroll")}
+                  color="#00897b"
+                />
+                <PowerupButton
+                  label="Shield"
+                  Icon={ShieldIcon}
+                  charges={powerupCharges.shield}
+                  active={activePowerup === "shield"}
+                  disabled={!canUsePowerups || powerupCharges.shield <= 0 || !board.some(r => r.some(c => c.piece === myColor))}
+                  onClick={() => activatePowerup("shield")}
+                  color="#f5a623"
+                />
+              </div>
             </div>
 
             {/* Skip turn — for when no words can be found */}
