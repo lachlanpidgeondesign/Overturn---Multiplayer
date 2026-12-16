@@ -12,7 +12,7 @@
 // If weaving ever fails within its attempt budget, we fall back to a curated
 // pool of pre-vetted boards so the player never gets a broken grid.
 
-import { DICTIONARY, isValidWord } from "./dictionary";
+import { COMMON_WORDS, forEachCommonWord } from "./commonWords";
 import { BOARD_POOL, type LetterGrid } from "./board-pool";
 
 export type Player = "blue" | "red" | null;
@@ -73,8 +73,8 @@ function shuffle<T>(arr: T[], rng: Rng): T[] {
 // Dictionary indexes, built lazily on first use so page load stays fast.
 //   byLength:  length -> list of playable words of that length
 //   posChar:   "len:pos:char" -> list of playable words with `char` at `pos`
-// Only playable (non-plural, 4-8 letter) words are indexed so anything we place
-// is guaranteed to be a legal move.
+// Only everyday words (already playable, 4-8 letters) are indexed, so every
+// word woven into the board is one most players would know.
 // ---------------------------------------------------------------------------
 let byLength: Map<number, string[]> | null = null;
 let posChar: Map<string, string[]> | null = null;
@@ -83,11 +83,8 @@ function buildIndexes(): void {
   if (byLength && posChar) return;
   byLength = new Map();
   posChar = new Map();
-  for (const raw of DICTIONARY) {
-    const L = raw.length;
-    if (L < MIN_LEN || L > MAX_LEN) continue;
-    if (!isValidWord(raw)) continue; // exclude plurals — they aren't playable
-    const w = raw; // already upper-cased in the dictionary
+  for (const w of COMMON_WORDS) {
+    const L = w.length;
     let list = byLength.get(L);
     if (!list) byLength.set(L, (list = []));
     list.push(w);
@@ -292,48 +289,6 @@ function weave(rng: Rng): Grid | null {
   return grid;
 }
 
-// ---------------------------------------------------------------------------
-// Validation — coverage is guaranteed by construction, so this mainly confirms
-// the board is rich enough to be fun. Stops early once the threshold is met.
-// ---------------------------------------------------------------------------
-const MIN_DISTINCT_WORDS = 24;
-
-function isRichEnough(grid: Grid): boolean {
-  const found = new Set<string>();
-  const visited = new Set<string>();
-
-  const dfs = (r: number, c: number, path: Coord[], word: string): boolean => {
-    const nextWord = word + grid[r][c];
-    if (nextWord.length >= MIN_LEN && isValidWord(nextWord)) {
-      found.add(nextWord);
-      if (found.size >= MIN_DISTINCT_WORDS) return true;
-    }
-    if (nextWord.length >= MAX_LEN) return false;
-    for (const [dr, dc] of DIRS) {
-      const nr = r + dr, nc = c + dc;
-      if (!inBounds(nr, nc)) continue;
-      const key = `${nr},${nc}`;
-      if (visited.has(key)) continue;
-      visited.add(key);
-      path.push([nr, nc]);
-      const done = dfs(nr, nc, path, nextWord);
-      path.pop();
-      visited.delete(key);
-      if (done) return true;
-    }
-    return false;
-  };
-
-  for (let r = 0; r < SIZE; r++) {
-    for (let c = 0; c < SIZE; c++) {
-      visited.clear();
-      visited.add(`${r},${c}`);
-      if (dfs(r, c, [[r, c]], "")) return true;
-    }
-  }
-  return found.size >= MIN_DISTINCT_WORDS;
-}
-
 // Every cell has a letter (sanity check for the coverage guarantee).
 function isComplete(grid: Grid): boolean {
   for (let r = 0; r < SIZE; r++) for (let c = 0; c < SIZE; c++) if (!grid[r][c]) return false;
@@ -360,10 +315,37 @@ export interface GenerateOptions {
   seed?: string;
 }
 
-// Fixed number of attempts (no wall-clock budget) so a given seed always
-// produces the same board regardless of machine speed — essential for the
-// shared daily board.
-const MAX_ATTEMPTS = 40;
+// How easy a board is to play with everyday words. For each cell we count the
+// distinct common words passing through it; a cell with few is a cell that's
+// hard to ever claim. Lower score is better: weak cells matter most, then the
+// weakest cell, then the overall number of words. Boards with too few words
+// overall are rejected (null).
+const WEAK_CELL = 6;
+const MIN_COMMON_WORDS = 60;
+
+function boardScore(letters: LetterGrid): number | null {
+  const perCell: Set<string>[][] = letters.map((row) => row.map(() => new Set<string>()));
+  const words = new Set<string>();
+  forEachCommonWord(letters, (word, path) => {
+    words.add(word);
+    for (const [r, c] of path) perCell[r][c].add(word);
+  });
+  let weak = 0;
+  let weakest = Infinity;
+  for (const row of perCell) {
+    for (const cell of row) {
+      if (cell.size < WEAK_CELL) weak += WEAK_CELL - cell.size;
+      weakest = Math.min(weakest, cell.size);
+    }
+  }
+  if (words.size < MIN_COMMON_WORDS) return null;
+  return weak * 1000 - Math.min(weakest, 20) * 50 - Math.min(words.size, 200);
+}
+
+// Fixed numbers of attempts (no wall-clock budget) so a given seed always
+// produces the same board regardless of machine speed.
+const MAX_ATTEMPTS = 60;
+const CANDIDATES = 6;
 
 /** Generate a fresh, always-fillable 6x6 letter grid as raw letters. */
 export function generateLetters(options: GenerateOptions = {}): LetterGrid {
@@ -371,14 +353,24 @@ export function generateLetters(options: GenerateOptions = {}): LetterGrid {
   const seed = options.seed ?? randomSeed();
   const rng = makeRng(seed);
 
-  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+  // Build a handful of complete boards and keep the easiest to play.
+  let best: LetterGrid | null = null;
+  let bestScore = Infinity;
+  let built = 0;
+  for (let attempt = 0; attempt < MAX_ATTEMPTS && built < CANDIDATES; attempt++) {
     const grid = weave(rng);
-    if (grid && isComplete(grid) && isRichEnough(grid)) {
-      return gridToLetters(grid);
+    if (!grid || !isComplete(grid)) continue;
+    const letters = gridToLetters(grid);
+    const score = boardScore(letters);
+    if (score === null) continue;
+    built++;
+    if (score < bestScore) {
+      best = letters;
+      bestScore = score;
     }
   }
   // Deterministic fallback so the player always gets a valid board.
-  return poolBoard(rng);
+  return best ?? poolBoard(rng);
 }
 
 /** Generate a fresh board as game cells ({ letter, piece: null }). */

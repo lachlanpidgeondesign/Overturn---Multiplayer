@@ -5,3 +5,9 @@ declare module "an-array-of-english-words" {
   const words: string[];
   export default words;
 }
+
+// `wordlist-english` ships one JSON array of lowercase words per SCOWL size.
+declare module "wordlist-english/*.json" {
+  const words: string[];
+  export default words;
+}

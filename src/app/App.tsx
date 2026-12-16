@@ -8,6 +8,7 @@ import StartGameScreen from "./components/StartGameScreen";
 import TutorialScreen from "./components/TutorialScreen";
 import NameDialog from "./components/NameDialog";
 import { isValidWord } from "./utils/dictionary";
+import { findCommonMoves } from "./utils/commonWords";
 import { generateBoard, randomSeed, poolBoardCells } from "./utils/boardGenerator";
 import { trackGameEnd, initializeConsent } from "./utils/analytics";
 import {
@@ -935,8 +936,14 @@ export default function App() {
   }
 
   // Find the shortest legal word the current player could play right now,
-  // respecting the same rules as a real move.
+  // respecting the same rules as a real move. Everyday words come first; the
+  // full dictionary is only searched if no everyday word fits.
   function findHintWord(currentBoard: CellState[][]): { word: string; cells: [number, number][] } | null {
+    const common = findCommonMoves(currentBoard, usedWords);
+    if (common.length > 0) {
+      common.sort((a, b) => a.word.length - b.word.length);
+      return common[0];
+    }
     const hasClaimedPieces = currentBoard.some(row => row.some(cell => cell.piece !== null));
     const found: { word: string; cells: [number, number][] }[] = [];
     for (let r = 0; r < 6; r++) {
@@ -1217,7 +1224,7 @@ export default function App() {
     
     // AI turn after short delay
     setTimeout(() => {
-      aiTurn(newBoard);
+      aiTurn(newBoard, word);
     }, 600);
     
     setSelectedCells([]);
@@ -1225,8 +1232,10 @@ export default function App() {
     setIsSelecting(false);
   }
 
-  // Simple AI that finds and plays a random valid word
-  function aiTurn(currentBoard: CellState[][]) {
+  // Simple AI that plays a random legal word, picked only from everyday words
+  // so it never plays anything obscure. `justPlayed` is the player's word from
+  // this turn, which isn't in `usedWords` yet when the AI is scheduled.
+  function aiTurn(currentBoard: CellState[][], justPlayed?: string) {
     // First check if the grid is full - if so, end the game immediately
     const allClaimed = currentBoard.every(row => row.every(cell => cell.piece !== null));
     if (allClaimed) {
@@ -1236,70 +1245,9 @@ export default function App() {
       return;
     }
     
-    // Check if there are any claimed pieces
-    const hasClaimedPieces = currentBoard.some(row => row.some(cell => cell.piece !== null));
-    
-    // Count empty cells - be more thorough when there are few left
-    const emptyCells = currentBoard.flat().filter(cell => cell.piece === null).length;
-    const shouldBeExhaustive = emptyCells <= 4; // Search all possibilities when close to game end
-    
-    // Find all possible words for AI - optimized for speed
-    const availableWords: { word: string; cells: [number, number][] }[] = [];
-    const seenWords = new Set<string>();
-    
-    // Search from every cell, but stop early if we find enough valid words (unless near end game)
-    let validWordCount = 0;
-    const targetValidWords = shouldBeExhaustive ? 1000 : 10; // More thorough search near end
-    
-    outerLoop: for (let r = 0; r < 6; r++) {
-      for (let c = 0; c < 6; c++) {
-        // Try to build words from this starting position using DFS
-        findWordsFromCell(r, c, currentBoard, [], "", availableWords, hasClaimedPieces);
-        
-        // Early termination: check if we have enough valid words
-        if (availableWords.length > validWordCount) {
-          // Quick filter to count valid words
-          const newWords = availableWords.slice(validWordCount);
-          const newValidWords = newWords.filter(({ word, cells }) => {
-            if (usedWords.has(word) || seenWords.has(word)) return false;
-            seenWords.add(word);
-            
-            if (!hasClaimedPieces) return true;
-            
-            const hasClaimedCell = cells.some(([r, c]) => currentBoard[r][c].piece !== null);
-            const hasEmptyCell = cells.some(([r, c]) => currentBoard[r][c].piece === null);
-            return hasClaimedCell && hasEmptyCell;
-          });
-          
-          validWordCount += newValidWords.length;
-          
-          // Stop searching if we have enough valid options
-          if (validWordCount >= targetValidWords) {
-            break outerLoop;
-          }
-        }
-      }
-    }
-    
-    // Final filter for valid words
-    let validWords = availableWords.filter(({ word, cells }) => {
-      if (usedWords.has(word)) return false;
-      
-      if (!hasClaimedPieces) return true;
-      
-      const hasClaimedCell = cells.some(([r, c]) => currentBoard[r][c].piece !== null);
-      const hasEmptyCell = cells.some(([r, c]) => currentBoard[r][c].piece === null);
-      return hasClaimedCell && hasEmptyCell;
-    });
-    
-    // Remove duplicates
-    const uniqueWords = new Map<string, { word: string; cells: [number, number][] }>();
-    validWords.forEach(item => {
-      if (!uniqueWords.has(item.word)) {
-        uniqueWords.set(item.word, item);
-      }
-    });
-    validWords = Array.from(uniqueWords.values());
+    const taken = new Set(usedWords);
+    if (justPlayed) taken.add(justPlayed);
+    const validWords = findCommonMoves(currentBoard, taken);
     
     if (validWords.length > 0) {
       // Pick a random word
