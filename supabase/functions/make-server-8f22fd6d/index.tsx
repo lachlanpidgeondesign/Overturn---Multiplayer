@@ -1,4 +1,4 @@
-import { Hono } from "npm:hono";
+import { Hono, type Context } from "npm:hono";
 import { cors } from "npm:hono/cors";
 import { logger } from "npm:hono/logger";
 import * as game from "./game_logic.ts";
@@ -12,97 +12,53 @@ app.use(
   cors({
     origin: "*",
     allowHeaders: ["Content-Type", "Authorization"],
-    allowMethods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allowMethods: ["GET", "POST", "OPTIONS"],
     exposeHeaders: ["Content-Length"],
     maxAge: 600,
   }),
 );
 
-app.get("/make-server-8f22fd6d/health", (c) => {
-  return c.json({ status: "ok" });
-});
+// Wrap a route so known game errors become clean JSON responses and anything
+// unexpected is logged without leaking details to the client.
+function route(fn: (c: Context, body: any) => Promise<unknown>) {
+  return async (c: Context) => {
+    try {
+      const body = c.req.method === "POST" ? await c.req.json() : null;
+      return c.json(await fn(c, body ?? {}));
+    } catch (e) {
+      if (e instanceof game.GameError) return c.json({ error: e.message }, e.status);
+      if (e instanceof SyntaxError) return c.json({ error: "Invalid request" }, 400);
+      console.error(e);
+      return c.json({ error: "Server error" }, 500);
+    }
+  };
+}
 
-app.post("/make-server-8f22fd6d/game/create", async (c) => {
-  try {
-    const { board } = await c.req.json();
-    const id = await game.createGame(board);
-    return c.json({ id });
-  } catch (e) {
-    console.error(e);
-    return c.json({ error: String(e) }, 500);
-  }
-});
+const P = "/make-server-8f22fd6d";
 
-app.post("/make-server-8f22fd6d/game/join", async (c) => {
-  try {
-    const { id } = await c.req.json();
-    const gameState = await game.joinGame(id);
-    if (!gameState) return c.json({ error: "Game not found" }, 404);
-    return c.json(gameState);
-  } catch (e) {
-    console.error(e);
-    return c.json({ error: String(e) }, 500);
-  }
-});
+app.get(`${P}/health`, (c) => c.json({ status: "ok" }));
 
-app.get("/make-server-8f22fd6d/game/:id", async (c) => {
-  try {
-    const id = c.req.param("id");
-    const gameState = await game.getGame(id);
-    if (!gameState) return c.json({ error: "Game not found" }, 404);
-    return c.json(gameState);
-  } catch (e) {
-    console.error(e);
-    return c.json({ error: String(e) }, 500);
-  }
-});
+app.post(`${P}/game/create`, route(async (_c, b) => ({
+  id: await game.createGame(b.board, b.mode, b.playerId, b.name),
+})));
 
-app.post("/make-server-8f22fd6d/game/move", async (c) => {
-  try {
-    const { id, board, currentPlayer, gameOver, winner, lastWord, lastWordPlayer, shields } = await c.req.json();
-    const gameState = await game.updateGame(id, board, currentPlayer, gameOver, winner, lastWord, lastWordPlayer, shields);
-    if (!gameState) return c.json({ error: "Game not found" }, 404);
-    return c.json(gameState);
-  } catch (e) {
-    console.error(e);
-    return c.json({ error: String(e) }, 500);
-  }
-});
+app.post(`${P}/game/join`, route((_c, b) => game.joinGame(b.id, b.playerId, b.name)));
 
-app.post("/make-server-8f22fd6d/game/skip", async (c) => {
-  try {
-    const { id, side, currentPlayer, shields } = await c.req.json();
-    const gameState = await game.skipTurn(id, side, currentPlayer, shields);
-    if (!gameState) return c.json({ error: "Game not found" }, 404);
-    return c.json(gameState);
-  } catch (e) {
-    console.error(e);
-    return c.json({ error: String(e) }, 500);
-  }
-});
+app.get(`${P}/game/:id`, route((c) => game.getGame(c.req.param("id"))));
 
-app.post("/make-server-8f22fd6d/game/powerup", async (c) => {
-  try {
-    const { id, side, board, shields, powerupType } = await c.req.json();
-    const gameState = await game.applyPowerup(id, side, board, shields, powerupType);
-    if (!gameState) return c.json({ error: "Game not found" }, 404);
-    return c.json(gameState);
-  } catch (e) {
-    console.error(e);
-    return c.json({ error: String(e) }, 500);
-  }
-});
+app.post(`${P}/game/move`, route((_c, b) =>
+  game.playWord(b.id, b.playerId, b.board, b.gameOver, b.lastWord, b.shields)
+));
 
-app.post("/make-server-8f22fd6d/game/rematch", async (c) => {
-  try {
-    const { id, side, board } = await c.req.json();
-    const gameState = await game.requestRematch(id, side, board);
-    if (!gameState) return c.json({ error: "Game not found" }, 404);
-    return c.json(gameState);
-  } catch (e) {
-    console.error(e);
-    return c.json({ error: String(e) }, 500);
-  }
-});
+app.post(`${P}/game/skip`, route((_c, b) => game.skipTurn(b.id, b.playerId, b.shields)));
+
+app.post(`${P}/game/powerup`, route((_c, b) =>
+  game.applyPowerup(b.id, b.playerId, b.board, b.shields, b.powerupType)
+));
+
+app.post(`${P}/game/rematch`, route((_c, b) => game.requestRematch(b.id, b.playerId, b.board)));
+
+// POST so the secret player id stays out of URLs and request logs.
+app.post(`${P}/games/mine`, route(async (_c, b) => ({ games: await game.listGames(b.playerId) })));
 
 Deno.serve(app.fetch);

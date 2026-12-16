@@ -6,10 +6,25 @@ import { motion, AnimatePresence } from "motion/react";
 import EndGameScreen from "./components/EndGameScreen";
 import StartGameScreen from "./components/StartGameScreen";
 import TutorialScreen from "./components/TutorialScreen";
+import NameDialog from "./components/NameDialog";
 import { isValidWord } from "./utils/dictionary";
-import { generateBoard, getDailySeed, randomSeed, poolBoardCells } from "./utils/boardGenerator";
+import { generateBoard, randomSeed, poolBoardCells } from "./utils/boardGenerator";
 import { trackGameEnd, initializeConsent } from "./utils/analytics";
-import { createGame, joinGame, getGame, updateGame, skipTurn, requestRematch, applyPowerup } from "./utils/multiplayer";
+import {
+  createGame,
+  joinGame,
+  getGame,
+  updateGame,
+  skipTurn,
+  requestRematch,
+  applyPowerup,
+  inviteUrl,
+  copyText,
+  formatTimeLeft,
+  getPlayerName,
+  setPlayerName,
+  type GameMode,
+} from "./utils/multiplayer";
 import {
   DEFAULT_POWERUP_CHARGES,
   POWERUP_LABELS,
@@ -32,6 +47,40 @@ type CellState = {
   piece: Player;
 };
 
+const TUTORIAL_DONE_KEY = "overturn:tutorialDone";
+
+// Power-up charges for turn-by-turn games are kept per game and round, so
+// leaving and coming back doesn't refill them.
+const chargesKey = (gameId: string, round: number) => `overturn:charges:${gameId}:${round}`;
+
+function loadCharges(gameId: string, round: number): PowerupCharges {
+  try {
+    const saved = JSON.parse(localStorage.getItem(chargesKey(gameId, round)) ?? "null");
+    if (saved && typeof saved.hint === "number") return saved;
+  } catch {
+    // ignore bad data and fall back to a full set
+  }
+  return { ...DEFAULT_POWERUP_CHARGES };
+}
+
+// Keep ?gameId= in the address bar so a refresh resumes the same game.
+function setGameUrl(id: string | null) {
+  const url = new URL(window.location.href);
+  if (id) url.searchParams.set("gameId", id);
+  else url.searchParams.delete("gameId");
+  window.history.replaceState(null, "", url);
+}
+
+// Live countdown for a turn-by-turn deadline.
+function TurnClock({ deadline }: { deadline: number }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  return <>{formatTimeLeft(deadline - now)}</>;
+}
+
 function IcoChevronLeft() {
   return (
     <div className="relative shrink-0 size-[20px]" data-name="ico-chevron-left">
@@ -44,14 +93,16 @@ function IcoChevronLeft() {
   );
 }
 
-function PuzzleHeader({ onHowToPlay }: { onHowToPlay: () => void }) {
+function PuzzleHeader({ onHowToPlay, onBack }: { onHowToPlay: () => void; onBack: () => void }) {
   return (
     <div className="bg-[#fdeed8] h-[44px] relative shrink-0 w-full" data-name="Puzzle Header">
       <div aria-hidden="true" className="absolute border-[#f8cd8b] border-[0px_0px_1px] border-solid inset-0 pointer-events-none" />
       <div className="flex flex-row items-center size-full">
         <div className="box-border content-stretch flex h-[44px] items-center justify-between px-[12px] py-[8px] relative w-full">
           <div className="content-stretch flex gap-[4px] items-center relative shrink-0 w-[116px]">
-            <IcoChevronLeft />
+            <button onClick={onBack} aria-label="Back to home" className="p-1 -m-1 rounded-full hover:bg-[#f8cd8b]/50 transition-colors cursor-pointer">
+              <IcoChevronLeft />
+            </button>
           </div>
           <div className="relative shrink-0 size-[28px]" data-name="Icon">
             <img alt="" className="absolute inset-0 max-w-none object-50%-50% object-cover pointer-events-none size-full" src={imgIcon} />
@@ -310,13 +361,26 @@ export default function App() {
   const [gameOver, setGameOver] = useState(false);
   const [showAdmirePuzzle, setShowAdmirePuzzle] = useState(false);
   const [showTutorial, setShowTutorial] = useState(false);
-  const [tutorialCompleted, setTutorialCompleted] = useState(false);
+  const [tutorialCompleted, setTutorialCompleted] = useState(() => localStorage.getItem(TUTORIAL_DONE_KEY) === "1");
 
   // Multiplayer state
   const [isMultiplayer, setIsMultiplayer] = useState(false);
   const [multiplayerGameId, setMultiplayerGameId] = useState<string | null>(null);
   const [playerSide, setPlayerSide] = useState<"blue" | "red">("blue");
   const [opponentConnected, setOpponentConnected] = useState(false);
+  // "live" games are played in one sitting; "async" (turn by turn) games give
+  // each player a day per move and can be resumed from the home screen.
+  const [onlineMode, setOnlineMode] = useState<GameMode>("live");
+  const isAsync = isMultiplayer && onlineMode === "async";
+  const [opponentName, setOpponentName] = useState("");
+  const opponentLabel = opponentName || "Opponent";
+  // When the current turn-by-turn move is due (null for live games).
+  const [turnDeadline, setTurnDeadline] = useState<number | null>(null);
+  // Set when the server decides the result, e.g. someone ran out of time.
+  const [serverWinner, setServerWinner] = useState<"blue" | "red" | "tie" | null>(null);
+  const [winReason, setWinReason] = useState<"timeout" | null>(null);
+  // A turn-by-turn invite opened by someone who hasn't picked a name yet.
+  const [pendingJoin, setPendingJoin] = useState<{ id: string; inviter: string } | null>(null);
 
   // Rematch coordination (multiplayer): both players must opt in to play again.
   const [rematchRequested, setRematchRequested] = useState(false);
@@ -344,15 +408,20 @@ export default function App() {
         const game = await getGame(multiplayerGameId);
         if (!game) return;
 
+        const opponentSide = playerSide === "blue" ? "red" : "blue";
+        const theirName = game.names?.[opponentSide] || "";
+        const them = theirName || "Opponent";
+        setOpponentName(theirName);
+        setTurnDeadline(game.turnDeadline ?? null);
+
         // Opponent connected
-        if (game.status === 'playing' && !opponentConnected) {
+        if (game.opponentJoined && !opponentConnected) {
           setOpponentConnected(true);
-          toast.success("Opponent connected!");
+          toast.success(theirName ? `${theirName} joined the game!` : "Opponent connected!");
         }
 
         // Reflect the opponent's rematch opt-in on the end screen.
         if (game.rematch) {
-          const opponentSide = playerSide === "blue" ? "red" : "blue";
           setOpponentWantsRematch(Boolean(game.rematch[opponentSide]));
         }
 
@@ -364,45 +433,39 @@ export default function App() {
           return;
         }
 
-        const serverMoveCount = game.moveCount;
-        if (typeof serverMoveCount === "number") {
-          // New server: only react to actions we haven't applied yet.
-          if (serverMoveCount > lastMoveCountRef.current) {
-            lastMoveCountRef.current = serverMoveCount;
-            setBoard(game.board);
-            if (Array.isArray(game.shields)) setShields(game.shields);
-            setCurrentPlayer(game.currentPlayer);
+        // Only react to actions we haven't applied yet.
+        if (game.moveCount > lastMoveCountRef.current) {
+          lastMoveCountRef.current = game.moveCount;
+          applyServerState(game);
 
-            const opponentSide = playerSide === "blue" ? "red" : "blue";
-            // Tell a power-up action apart from a word/skip using lastPowerup.
-            const powerupAction = game.lastPowerup && game.lastPowerup.moveCount === serverMoveCount
-              ? game.lastPowerup
-              : null;
-            if (powerupAction) {
-              if (powerupAction.side === opponentSide) {
-                const label = POWERUP_LABELS[powerupAction.type as PowerupType] ?? "a power-up";
-                toast(`Opponent used ${label}`);
-              }
-            } else if (game.lastWordPlayer === opponentSide) {
-              if (game.lastWord) {
-                const opponentWord = game.lastWord as string;
-                setPlayedWords(prev => [...prev, { word: opponentWord, player: opponentSide }]);
-                setUsedWords(prev => new Set(prev).add(opponentWord));
-                setLastValidWord(opponentWord);
-                setLastValidWordPlayer(opponentSide);
-                toast(`Opponent played "${opponentWord}"`);
-              } else {
-                toast("Opponent skipped their turn");
-              }
+          const timeout = game.lastTimeout?.moveCount === game.moveCount ? game.lastTimeout : null;
+          // Tell a power-up action apart from a word/skip using lastPowerup.
+          const powerupAction = game.lastPowerup?.moveCount === game.moveCount ? game.lastPowerup : null;
+          if (timeout) {
+            const lost = game.status === "finished";
+            if (timeout.side === playerSide) {
+              if (lost) toast.error("You ran out of time and lost the game");
+              else toast.error("You ran out of time, so your turn was skipped. Next time you'll lose.");
+            } else {
+              toast(lost ? `${them} ran out of time. You win!` : `${them} ran out of time, so their turn was skipped`);
+            }
+          } else if (powerupAction) {
+            if (powerupAction.side === opponentSide) {
+              const label = POWERUP_LABELS[powerupAction.type as PowerupType] ?? "a power-up";
+              toast(`${them} used ${label}`);
+            }
+          } else if (game.lastWordPlayer === opponentSide) {
+            if (game.lastWord) {
+              toast(`${them} played "${game.lastWord}"`);
+            } else {
+              toast(`${them} skipped their turn`);
             }
           }
-        } else {
-          // Old server fallback: diff the board directly.
-          if (JSON.stringify(board) !== JSON.stringify(game.board)) setBoard(game.board);
-          if (game.currentPlayer !== currentPlayer) setCurrentPlayer(game.currentPlayer);
         }
 
         if (game.status === 'finished' && !gameOver) {
+          setServerWinner(game.winner ?? null);
+          setWinReason(game.winReason ?? null);
           setGameOver(true);
         }
       } catch (e) {
@@ -411,39 +474,111 @@ export default function App() {
     }, 2000);
 
     return () => clearInterval(interval);
-  }, [isMultiplayer, multiplayerGameId, board, currentPlayer, opponentConnected, gameOver, playerSide]);
+  }, [isMultiplayer, multiplayerGameId, opponentConnected, gameOver, playerSide]);
 
-  async function handleJoinGame(id: string) {
+  // Copy the shared parts of a server game onto the local board.
+  function applyServerState(game: any) {
+    setBoard(game.board);
+    setCurrentPlayer(game.currentPlayer);
+    setShields(Array.isArray(game.shields) ? game.shields : []);
+    const words: { word: string; player: "blue" | "red" }[] = Array.isArray(game.words) ? game.words : [];
+    setPlayedWords(words);
+    setUsedWords(new Set(words.map(w => w.word)));
+    if (game.lastWord) {
+      setLastValidWord(game.lastWord);
+      setLastValidWordPlayer(game.lastWordPlayer);
+    }
+    setTurnDeadline(game.turnDeadline ?? null);
+  }
+
+  // The server rejected an action (for example the turn had already timed
+  // out), so reload its version of the game.
+  async function resyncFromServer() {
+    if (!multiplayerGameId) return;
+    const game = await getGame(multiplayerGameId);
+    if (!game) {
+      toast.error("Couldn't reach the game server. Check your connection.");
+      return;
+    }
+    toast.error("That move didn't go through, so the board has been refreshed");
+    lastMoveCountRef.current = game.moveCount ?? lastMoveCountRef.current;
+    applyServerState(game);
+    if (game.status === "finished") {
+      setServerWinner(game.winner ?? null);
+      setWinReason(game.winReason ?? null);
+      setGameOver(true);
+    }
+  }
+
+  // Join a game from an invite link, or resume one you're already in. The
+  // server recognises returning players, so you always get your own side back.
+  async function handleJoinGame(id: string, name?: string) {
     try {
-      const game = await joinGame(id);
-      if (game) {
-        setBoard(game.board);
-        setBoardRevealKey(k => k + 1);
-        setCurrentPlayer(game.currentPlayer);
-        setIsMultiplayer(true);
-        setMultiplayerGameId(id);
-        setPlayerSide("red");
-        lastMoveCountRef.current = game.moveCount ?? 0;
-        roundRef.current = game.round ?? 0;
-        setPlayedWords([]);
-        setUsedWords(new Set());
-        resetPowerups();
-        setGameStarted(true);
-        setOpponentConnected(true);
-        toast.success("Joined game!");
-      } else {
-        toast.error("Game not found or expired");
+      // First-time visitors to a turn-by-turn invite pick a name before joining.
+      if (name === undefined && !getPlayerName()) {
+        const preview = await getGame(id);
+        if (preview?.mode === "async" && !preview.opponentJoined) {
+          setPendingJoin({ id, inviter: preview.names?.blue || "A friend" });
+          return;
+        }
       }
+      if (name) setPlayerName(name);
+
+      const game = await joinGame(id);
+      if (!game || game.error) {
+        toast.error(game?.error ?? "Game not found or expired");
+        setGameUrl(null);
+        return;
+      }
+      const side: "blue" | "red" = game.yourSide ?? "red";
+      const opponentSide = side === "blue" ? "red" : "blue";
+      const round = game.round ?? 0;
+
+      resetPowerups();
+      applyServerState(game);
+      if (game.mode === "async") setPowerupCharges(loadCharges(id, round));
+      setBoardRevealKey(k => k + 1);
+      setIsMultiplayer(true);
+      setOnlineMode(game.mode === "async" ? "async" : "live");
+      setMultiplayerGameId(id);
+      setPlayerSide(side);
+      setOpponentName(game.names?.[opponentSide] ?? "");
+      setOpponentConnected(Boolean(game.opponentJoined));
+      lastMoveCountRef.current = game.moveCount ?? 0;
+      roundRef.current = round;
+      setSelectedCells([]);
+      setCurrentWord("");
+      setIsSelecting(false);
+      setInvalidWordMessage(null);
+      setAiSelectedCells([]);
+      setAiIsThinking(false);
+      setUserWordsPlayed([]);
+      setRematchRequested(Boolean(game.rematch?.[side]));
+      setOpponentWantsRematch(Boolean(game.rematch?.[opponentSide]));
+      setServerWinner(game.status === "finished" ? game.winner ?? null : null);
+      setWinReason(game.winReason ?? null);
+      setGameOver(game.status === "finished");
+      setShowAdmirePuzzle(false);
+      setGameStarted(true);
+      setGameUrl(id);
+      if (game.mode !== "async") toast.success("Joined game!");
     } catch (e) {
       console.error(e);
       toast.error("Failed to join game");
     }
   }
 
-  async function handleStartOnlineGame() {
+  async function copyInviteLink(id = multiplayerGameId) {
+    if (!id) return;
+    const url = inviteUrl(id);
+    if (await copyText(url)) toast.success("Invite link copied!");
+    else window.prompt("Copy this link to invite your opponent:", url);
+  }
+
+  async function handleStartOnlineGame(mode: GameMode) {
     try {
       const newBoard = generateBoard({ seed: randomSeed() });
-      const { id } = await createGame(newBoard);
+      const { id } = await createGame(newBoard, mode);
       if (!id) {
         toast.error("Failed to create game. Please try again.");
         return;
@@ -452,8 +587,15 @@ export default function App() {
       setBoardRevealKey(k => k + 1);
       setCurrentPlayer("blue");
       setIsMultiplayer(true);
+      setOnlineMode(mode);
       setMultiplayerGameId(id);
       setPlayerSide("blue");
+      setOpponentName("");
+      setTurnDeadline(null);
+      setServerWinner(null);
+      setWinReason(null);
+      setLastValidWord(null);
+      setLastValidWordPlayer(null);
       lastMoveCountRef.current = 0;
       roundRef.current = 0;
       setPlayedWords([]);
@@ -461,52 +603,15 @@ export default function App() {
       resetPowerups();
       setGameStarted(true);
       setOpponentConnected(false);
-      
-      // Build an invite link that preserves the full app path (important for
-      // GitHub Pages, where the app is served from a sub-path like
-      // /Overturn---Multiplayer/). Using only origin would drop that path and 404.
-      const basePath = window.location.pathname.replace(/index\.html?$/, "");
-      const url = `${window.location.origin}${basePath}?gameId=${id}`;
-      
-      const copyLegacy = () => {
-        const textArea = document.createElement("textarea");
-        textArea.value = url;
-        textArea.style.position = "fixed";
-        textArea.style.left = "-9999px";
-        document.body.appendChild(textArea);
-        textArea.focus();
-        textArea.select();
-        
-        try {
-          const successful = document.execCommand('copy');
-          document.body.removeChild(textArea);
-          if (successful) {
-            toast.success("Game created! Link copied!");
-            return true;
-          }
-        } catch (err) {
-          document.body.removeChild(textArea);
-        }
-        return false;
-      };
+      setGameUrl(id);
 
-      const showManualCopy = () => {
+      const url = inviteUrl(id);
+      if (await copyText(url)) {
+        toast.success(mode === "async"
+          ? "Game created and invite link copied. Play your first word whenever you like."
+          : "Game created! Link copied — send it to a friend!");
+      } else {
         window.prompt("Game created! Copy this link to invite your opponent:", url);
-      };
-
-      // Prefer the modern async Clipboard API (works on HTTPS such as GitHub
-      // Pages), then fall back to execCommand, then to a manual copy prompt.
-      try {
-        if (navigator.clipboard && window.isSecureContext) {
-          await navigator.clipboard.writeText(url);
-          toast.success("Game created! Link copied — send it to a friend!");
-        } else if (!copyLegacy()) {
-          showManualCopy();
-        }
-      } catch {
-        if (!copyLegacy()) {
-          showManualCopy();
-        }
       }
     } catch (e) {
       console.error(e);
@@ -558,6 +663,12 @@ export default function App() {
   useEffect(() => {
     initializeConsent();
   }, []);
+
+  // Remember power-up charges for turn-by-turn games across visits.
+  useEffect(() => {
+    if (!isAsync || !multiplayerGameId) return;
+    localStorage.setItem(chargesKey(multiplayerGameId, roundRef.current), JSON.stringify(powerupCharges));
+  }, [isAsync, multiplayerGameId, powerupCharges]);
 
   // Set theme color for iOS Safari status bar based on current screen
   useEffect(() => {
@@ -614,14 +725,15 @@ export default function App() {
     setOpponentConnected(false);
     setRematchRequested(false);
     setOpponentWantsRematch(false);
+    setOnlineMode("live");
+    setOpponentName("");
+    setTurnDeadline(null);
+    setServerWinner(null);
+    setWinReason(null);
     lastMoveCountRef.current = 0;
     roundRef.current = 0;
 
-    // Clear URL param if present
-    if (window.history.pushState) {
-        const newUrl = window.location.protocol + "//" + window.location.host + window.location.pathname;
-        window.history.pushState({path:newUrl},'',newUrl);
-    }
+    setGameUrl(null);
   }
 
   // Shared setup for a fresh single-player game on a freshly generated board.
@@ -648,19 +760,27 @@ export default function App() {
     setOpponentConnected(false);
     setRematchRequested(false);
     setOpponentWantsRematch(false);
+    setOnlineMode("live");
+    setOpponentName("");
+    setTurnDeadline(null);
+    setServerWinner(null);
+    setWinReason(null);
     lastMoveCountRef.current = 0;
     roundRef.current = 0;
     setGameStarted(true);
   }
 
-  // Start a local game on a fresh, randomly generated board.
+  // Start a game against the computer on a fresh, randomly generated board.
   function handleStartLocalGame() {
     beginLocalGame(randomSeed());
   }
 
-  // Start the shared Daily Challenge board — identical for everyone each day.
-  function handleStartDailyGame() {
-    beginLocalGame(getDailySeed());
+  // Head back to the home screen. Turn-by-turn games are saved on the server,
+  // but leaving a live or computer game part-way through abandons it.
+  function handleBack() {
+    const inProgress = !gameOver && (isMultiplayer ? !isAsync : playedWords.length > 0);
+    if (inProgress && !window.confirm("Leave this game? You won't be able to come back to it.")) return;
+    restartGame();
   }
 
   // Reset local state for a fresh multiplayer round after both players opt into
@@ -671,6 +791,9 @@ export default function App() {
     setBoard(game.board);
     setBoardRevealKey(k => k + 1);
     setCurrentPlayer(game.currentPlayer ?? "blue");
+    setTurnDeadline(game.turnDeadline ?? null);
+    setServerWinner(null);
+    setWinReason(null);
     setGameOver(false);
     setShowAdmirePuzzle(false);
     setSelectedCells([]);
@@ -706,10 +829,12 @@ export default function App() {
       setCurrentPlayer(nextPlayer);
       setLastValidWord(null);
       toast("You skipped your turn");
-      skipTurn(multiplayerGameId, playerSide, nextPlayer, nextShields)
+      skipTurn(multiplayerGameId, nextShields)
         .then(state => {
-          if (state && typeof state.moveCount === "number") lastMoveCountRef.current = state.moveCount;
-          if (state && state.status === "finished") {
+          if (!state) { resyncFromServer(); return; }
+          if (typeof state.moveCount === "number") lastMoveCountRef.current = state.moveCount;
+          setTurnDeadline(state.turnDeadline ?? null);
+          if (state.status === "finished") {
             const w = bluePieces > redPieces ? "player" : redPieces > bluePieces ? "ai" : "tie";
             trackGameEnd(bluePieces, redPieces, w, userWordsPlayed);
             setGameOver(true);
@@ -732,7 +857,7 @@ export default function App() {
     if (isMultiplayer && multiplayerGameId) {
       const freshBoard = generateBoard({ seed: randomSeed() });
       setRematchRequested(true);
-      requestRematch(multiplayerGameId, playerSide, freshBoard)
+      requestRematch(multiplayerGameId, freshBoard)
         .then(state => {
           if (!state) {
             toast.error("Couldn't reach your opponent. Starting a new game.");
@@ -764,7 +889,7 @@ export default function App() {
   // may be used. Mirrors the Skip button's gating.
   const canUsePowerups = !gameOver && (
     isMultiplayer
-      ? (opponentConnected && currentPlayer === playerSide)
+      ? ((opponentConnected || isAsync) && currentPlayer === playerSide)
       : (currentPlayer === "blue" && !aiIsThinking && aiSelectedCells.length === 0)
   );
 
@@ -849,8 +974,11 @@ export default function App() {
     toast.success(`Rerolled to "${newLetter}"`);
     // Sync the new board to the opponent without ending the turn.
     if (isMultiplayer && multiplayerGameId) {
-      applyPowerup(multiplayerGameId, myColor, newBoard, shields, "reroll")
-        .then(state => { if (state && typeof state.moveCount === "number") lastMoveCountRef.current = state.moveCount; })
+      applyPowerup(multiplayerGameId, newBoard, shields, "reroll")
+        .then(state => {
+          if (!state) { resyncFromServer(); return; }
+          if (typeof state.moveCount === "number") lastMoveCountRef.current = state.moveCount;
+        })
         .catch(e => console.error(e));
     }
   }
@@ -893,8 +1021,11 @@ export default function App() {
     setShieldSelection([]);
     toast.success(`Shielded ${count} circle${count > 1 ? "s" : ""}`);
     if (isMultiplayer && multiplayerGameId) {
-      applyPowerup(multiplayerGameId, myColor, board, newShields, "shield")
-        .then(state => { if (state && typeof state.moveCount === "number") lastMoveCountRef.current = state.moveCount; })
+      applyPowerup(multiplayerGameId, board, newShields, "shield")
+        .then(state => {
+          if (!state) { resyncFromServer(); return; }
+          if (typeof state.moveCount === "number") lastMoveCountRef.current = state.moveCount;
+        })
         .catch(e => console.error(e));
     }
   }
@@ -1058,18 +1189,21 @@ export default function App() {
       const nextPlayer = activeColor === "blue" ? "red" : "blue";
       // End the game as soon as the grid is completely filled.
       const boardFull = newBoard.every(r => r.every(cell => cell.piece !== null));
-      let winner: "blue" | "red" | "tie" | undefined;
       if (boardFull) {
         const blue = newBoard.flat().filter(c => c.piece === "blue").length;
         const red = newBoard.flat().filter(c => c.piece === "red").length;
-        winner = blue > red ? "blue" : red > blue ? "red" : "tie";
+        const winner = blue > red ? "blue" : red > blue ? "red" : "tie";
         const analyticsWinner = winner === "tie" ? "tie" : winner === playerSide ? "player" : "ai";
         trackGameEnd(blue, red, analyticsWinner, userWordsPlayed);
         setGameOver(true);
       }
       setCurrentPlayer(nextPlayer);
-      updateGame(multiplayerGameId, newBoard, nextPlayer, boardFull, winner, word, activeColor, nextShields)
-        .then(state => { if (state && typeof state.moveCount === "number") lastMoveCountRef.current = state.moveCount; })
+      updateGame(multiplayerGameId, newBoard, boardFull, word, nextShields)
+        .then(state => {
+          if (!state) { resyncFromServer(); return; }
+          if (typeof state.moveCount === "number") lastMoveCountRef.current = state.moveCount;
+          setTurnDeadline(state.turnDeadline ?? null);
+        })
         .catch(e => console.error(e));
       
       setSelectedCells([]);
@@ -1471,7 +1605,7 @@ export default function App() {
   // is still going). In single-player the AI must not be mid-move.
   const canSkip = !gameOver && (
     isMultiplayer
-      ? (opponentConnected && currentPlayer === playerSide)
+      ? ((opponentConnected || isAsync) && currentPlayer === playerSide)
       : (currentPlayer === "blue" && !aiIsThinking && aiSelectedCells.length === 0)
   );
 
@@ -1488,18 +1622,22 @@ export default function App() {
         redPieces={redPieces}
         onPlayAgain={handlePlayAgain}
         onAdmirePuzzle={() => setShowAdmirePuzzle(true)}
+        onHome={isMultiplayer ? restartGame : undefined}
         isMultiplayer={isMultiplayer}
         playerSide={playerSide}
         playedWords={playedWords}
         rematchRequested={rematchRequested}
         opponentWantsRematch={opponentWantsRematch}
+        winner={serverWinner}
+        winReason={winReason}
+        opponentName={opponentName}
       />
     );
   }
 
   return (
     <div className="bg-[#fcfcfc] min-h-screen flex flex-col">
-      <PuzzleHeader onHowToPlay={() => setShowTutorial(true)} />
+      <PuzzleHeader onHowToPlay={() => setShowTutorial(true)} onBack={handleBack} />
       
       {showAdmirePuzzle && (
         <div className="bg-[#fdeed8] p-4 border-b border-[#f8cd8b] text-center">
@@ -1697,13 +1835,13 @@ export default function App() {
               <ScoreCard 
                 player="blue" 
                 pieces={bluePieces} 
-                name={isMultiplayer && playerSide === "red" ? "Opponent" : "You"} 
+                name={isMultiplayer && playerSide === "red" ? opponentLabel : "You"} 
                 isActive={currentPlayer === "blue"}
               />
               <ScoreCard 
                 player="red" 
                 pieces={redPieces} 
-                name={isMultiplayer && playerSide === "red" ? "You" : (isMultiplayer ? "Opponent" : "Extra")} 
+                name={isMultiplayer && playerSide === "red" ? "You" : (isMultiplayer ? opponentLabel : "Extra")} 
                 isActive={currentPlayer === "red"}
               />
             </div>
@@ -1718,46 +1856,20 @@ export default function App() {
               <p className="font-['Inter:Semi_Bold',sans-serif] font-semibold text-[13px] text-[#191919] text-center">
                 {isMultiplayer ? (
                    !opponentConnected ? (
-                      <span className="cursor-pointer" onClick={() => {
-                        const url = `${window.location.origin}?gameId=${multiplayerGameId}`;
-                        
-                        const copyLegacy = () => {
-                          const textArea = document.createElement("textarea");
-                          textArea.value = url;
-                          textArea.style.position = "fixed";
-                          textArea.style.left = "-9999px";
-                          document.body.appendChild(textArea);
-                          textArea.focus();
-                          textArea.select();
-                          
-                          try {
-                            const successful = document.execCommand('copy');
-                            document.body.removeChild(textArea);
-                            if (successful) {
-                              toast.success("Link copied!");
-                              return true;
-                            }
-                          } catch (err) {
-                            document.body.removeChild(textArea);
-                          }
-                          return false;
-                        };
-
-                        const showManualCopy = () => {
-                          window.prompt("Copy this link to invite your opponent:", url);
-                        };
-
-                        // Direct fallback chain: Legacy -> Manual
-                        // Avoids using navigator.clipboard.writeText entirely to prevent 
-                        // "NotAllowedError" in restrictive iframe environments
-                        if (!copyLegacy()) {
-                          showManualCopy();
-                        }
-                      }}>
-                        Waiting for opponent... Tap to copy link
+                      <span className="cursor-pointer" onClick={() => copyInviteLink()}>
+                        {isAsync && currentPlayer === playerSide
+                          ? "Your turn · play your first word, then tap here to copy the invite link"
+                          : "Waiting for opponent... Tap to copy link"}
                       </span>
                    ) : (
-                      currentPlayer === playerSide ? "Your turn" : "Opponent's turn"
+                      <>
+                        {currentPlayer === playerSide ? "Your turn" : `${opponentLabel}'s turn`}
+                        {isAsync && turnDeadline && !gameOver && (
+                          <span className="font-['Inter:Regular',sans-serif] font-normal text-[#666666]">
+                            {" · "}<TurnClock deadline={turnDeadline} /> left
+                          </span>
+                        )}
+                      </>
                    )
                 ) : (
                    currentPlayer === "blue" ? "Your turn" : "Extra is thinking..."
@@ -1859,7 +1971,7 @@ export default function App() {
                   {[...playedWords].reverse().map((entry, i) => {
                     const isBlue = entry.player === "blue";
                     const who = isMultiplayer
-                      ? (entry.player === playerSide ? "You" : "Opponent")
+                      ? (entry.player === playerSide ? "You" : opponentLabel)
                       : (isBlue ? "You" : "Extra");
                     return (
                       <span
@@ -1890,10 +2002,12 @@ export default function App() {
             onComplete={() => {
               setShowTutorial(false);
               setTutorialCompleted(true);
+              localStorage.setItem(TUTORIAL_DONE_KEY, "1");
             }}
             onSkip={() => {
               setShowTutorial(false);
               setTutorialCompleted(true);
+              localStorage.setItem(TUTORIAL_DONE_KEY, "1");
             }}
           />
         )}
@@ -1901,7 +2015,37 @@ export default function App() {
       
       <AnimatePresence>
         {!gameStarted && (
-          <StartGameScreen onStartGame={handleStartLocalGame} onPlayOnline={handleStartOnlineGame} onPlayDaily={handleStartDailyGame} />
+          <StartGameScreen
+            onPlayLive={() => handleStartOnlineGame("live")}
+            onPlayTurnByTurn={() => handleStartOnlineGame("async")}
+            onPlayComputer={handleStartLocalGame}
+            onOpenGame={id => handleJoinGame(id)}
+          />
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {pendingJoin && (
+          <NameDialog
+            title={`${pendingJoin.inviter} invited you to a turn-by-turn game`}
+            description={
+              <ul className="list-disc pl-5 flex flex-col gap-1">
+                <li>You have <strong>1 day</strong> for each move.</li>
+                <li>Run out of time once and your turn is skipped. Run out again and you lose.</li>
+                <li>Your games appear on the home screen of this browser.</li>
+              </ul>
+            }
+            confirmLabel="Join game"
+            onCancel={() => {
+              setPendingJoin(null);
+              setGameUrl(null);
+            }}
+            onConfirm={name => {
+              const { id } = pendingJoin;
+              setPendingJoin(null);
+              handleJoinGame(id, name);
+            }}
+          />
         )}
       </AnimatePresence>
     </div>

@@ -9,11 +9,16 @@ interface EndGameScreenProps {
   redPieces: number;
   onPlayAgain: () => void;
   onAdmirePuzzle: () => void;
+  onHome?: () => void;
   isMultiplayer?: boolean;
   playerSide?: "blue" | "red";
   playedWords?: { word: string; player: "blue" | "red" }[];
   rematchRequested?: boolean;
   opponentWantsRematch?: boolean;
+  // Set when the server decided the result, e.g. someone ran out of time.
+  winner?: "blue" | "red" | "tie" | null;
+  winReason?: "timeout" | null;
+  opponentName?: string;
 }
 
 function Icon() {
@@ -114,24 +119,27 @@ function PlayerCard({ name, words, pieces, isBlue }: PlayerCardProps) {
   );
 }
 
-function ResultsContainer({ blueWords, bluePieces, redWords, redPieces, isMultiplayer, playerSide }: Omit<EndGameScreenProps, 'onPlayAgain' | 'onAdmirePuzzle'>) {
+function ResultsContainer({ blueWords, bluePieces, redWords, redPieces, isMultiplayer, playerSide, winner, winReason, opponentName: givenOpponentName }: Omit<EndGameScreenProps, 'onPlayAgain' | 'onAdmirePuzzle'>) {
   // Present results from the local player's perspective. In single-player the
   // player is always blue and the opponent is the AI ("Extra").
   const youAreBlue = !isMultiplayer || playerSide !== "red";
+  const yourSide = youAreBlue ? "blue" : "red";
   const yourPieces = youAreBlue ? bluePieces : redPieces;
   const theirPieces = youAreBlue ? redPieces : bluePieces;
-  const opponentName = isMultiplayer ? "Opponent" : "Extra";
-  const youWon = yourPieces > theirPieces;
-  const tie = yourPieces === theirPieces;
+  const opponentName = isMultiplayer ? (givenOpponentName || "Opponent") : "Extra";
+  const youWon = winner ? winner === yourSide : yourPieces > theirPieces;
+  const tie = winner ? winner === "tie" : yourPieces === theirPieces;
 
-  const mainMessage = youWon
+  const mainMessage = winReason === "timeout"
+    ? (youWon ? `${opponentName} ran out of time. You win!` : `You ran out of time. ${opponentName} wins.`)
+    : youWon
     ? `You claimed ${yourPieces} pieces and beat ${opponentName}!`
     : tie
     ? `It's a tie! You both claimed ${yourPieces} pieces.`
     : `${opponentName} claimed ${theirPieces} pieces and won!`;
 
-  const blueName = isMultiplayer ? (playerSide === "blue" ? "You" : "Opponent") : "You";
-  const redName = isMultiplayer ? (playerSide === "red" ? "You" : "Opponent") : "Extra";
+  const blueName = isMultiplayer ? (playerSide === "blue" ? "You" : opponentName) : "You";
+  const redName = isMultiplayer ? (playerSide === "red" ? "You" : opponentName) : "Extra";
 
   return (
     <div className="content-stretch flex flex-col gap-[16px] items-center relative shrink-0 w-full" data-name="Results Container">
@@ -150,7 +158,7 @@ function ResultsContainer({ blueWords, bluePieces, redWords, redPieces, isMultip
 }
 
 // A compact recap of every word each player claimed during the game.
-function PlayedWordsRecap({ playedWords, isMultiplayer, playerSide }: Pick<EndGameScreenProps, 'playedWords' | 'isMultiplayer' | 'playerSide'>) {
+function PlayedWordsRecap({ playedWords, isMultiplayer, playerSide, opponentName }: Pick<EndGameScreenProps, 'playedWords' | 'isMultiplayer' | 'playerSide' | 'opponentName'>) {
   if (!playedWords || playedWords.length === 0) return null;
 
   return (
@@ -162,7 +170,7 @@ function PlayedWordsRecap({ playedWords, isMultiplayer, playerSide }: Pick<EndGa
         {playedWords.map((entry, i) => {
           const isBlue = entry.player === "blue";
           const who = isMultiplayer
-            ? (entry.player === playerSide ? "You" : "Opponent")
+            ? (entry.player === playerSide ? "You" : (opponentName || "Opponent"))
             : (isBlue ? "You" : "Extra");
           return (
             <span
@@ -183,7 +191,7 @@ function PlayedWordsRecap({ playedWords, isMultiplayer, playerSide }: Pick<EndGa
   );
 }
 
-function ButtonsContainer({ onPlayAgain, onAdmirePuzzle, isMultiplayer, rematchRequested, opponentWantsRematch }: Pick<EndGameScreenProps, 'onPlayAgain' | 'onAdmirePuzzle' | 'isMultiplayer' | 'rematchRequested' | 'opponentWantsRematch'>) {
+function ButtonsContainer({ onPlayAgain, onAdmirePuzzle, onHome, isMultiplayer, rematchRequested, opponentWantsRematch }: Pick<EndGameScreenProps, 'onPlayAgain' | 'onAdmirePuzzle' | 'onHome' | 'isMultiplayer' | 'rematchRequested' | 'opponentWantsRematch'>) {
   const waiting = Boolean(isMultiplayer && rematchRequested && !opponentWantsRematch);
   const opponentReady = Boolean(isMultiplayer && opponentWantsRematch);
 
@@ -230,6 +238,14 @@ function ButtonsContainer({ onPlayAgain, onAdmirePuzzle, isMultiplayer, rematchR
           <p className="leading-[20px] whitespace-pre">Admire puzzle</p>
         </div>
       </button>
+      {onHome && (
+        <button
+          onClick={onHome}
+          className="w-full py-2 font-['Inter:Semi_Bold',sans-serif] font-semibold text-[14px] text-[#926725] hover:underline cursor-pointer"
+        >
+          Back to home
+        </button>
+      )}
     </div>
   );
 }
@@ -245,15 +261,20 @@ function EndGameResults(props: EndGameScreenProps) {
         redPieces={props.redPieces}
         isMultiplayer={props.isMultiplayer}
         playerSide={props.playerSide}
+        winner={props.winner}
+        winReason={props.winReason}
+        opponentName={props.opponentName}
       />
       <PlayedWordsRecap
         playedWords={props.playedWords}
         isMultiplayer={props.isMultiplayer}
         playerSide={props.playerSide}
+        opponentName={props.opponentName}
       />
       <ButtonsContainer 
         onPlayAgain={props.onPlayAgain}
         onAdmirePuzzle={props.onAdmirePuzzle}
+        onHome={props.onHome}
         isMultiplayer={props.isMultiplayer}
         rematchRequested={props.rematchRequested}
         opponentWantsRematch={props.opponentWantsRematch}
