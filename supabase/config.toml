@@ -1,0 +1,7 @@
+project_id = "overturn-multiplayer"
+
+# The game calls this function with the project's public (anon/publishable) key,
+# and the server has no user auth, so gateway JWT checks are turned off.
+[functions.make-server-8f22fd6d]
+verify_jwt = false
+entrypoint = "./functions/make-server-8f22fd6d/index.tsx"
